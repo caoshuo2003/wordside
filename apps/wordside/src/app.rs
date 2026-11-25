@@ -212,7 +212,7 @@ struct App {
     /// (see `pin_top`): the bottom of the work area, past the word's line.
     floor: Option<i32>,
     /// How tall a card above the word stays at least (DIP), so that under its pinned top there
-    /// is room for its longest part of speech (see `reserve`).
+    /// is room for its longest part of speech with its examples open (see `reserve`).
     reserve: Option<f32>,
 }
 
@@ -608,6 +608,7 @@ impl App {
     }
 
     /// How tall the card would be on its longest part of speech, as far as `MAX_CARD`.
+    /// With every example open (capped there too), so that opening them fits as well.
     fn tallest(&self) -> Option<f32> {
         let Content::Entry(view) = &self.content else {
             return None;
@@ -620,6 +621,7 @@ impl App {
             .filter_map(|tab| {
                 let mut other = (**view).clone();
                 other.select_tab(tab);
+                other.open_all();
                 render::build(&self.dwrite, &Content::Entry(Box::new(other)), head())
                     .ok()
                     .map(|frame| frame.height())
@@ -629,9 +631,11 @@ impl App {
 
     /// Pinned, a card above the word grows down past the word's line (see `pin_top`), but a
     /// word near the bottom of the screen leaves little room there. So a card above the word
-    /// opens tall enough that its top sits where its longest part of speech still fits above
-    /// the work area's bottom: room left below a shorter one only when there is no other way
-    /// (maintainer, 2026-11-26: “太扁了”, but “也不能说最小高度”). It keeps that room once
+    /// opens tall enough that its top sits where its longest part of speech, examples open,
+    /// still fits above the work area's bottom: room left below what it shows only when there
+    /// is no other way (maintainer, 2026-11-26: “太扁了”, but “也不能说最小高度”; then, shown
+    /// that opening examples near the bottom still scrolled, chose to keep room for them
+    /// too: “也预留展开高度”). It keeps that room once
     /// pinned, until the reader picks another part of speech: from there on it follows what it
     /// shows, shrinking upwards, the room below its top kept.
     fn reserve(&mut self) {

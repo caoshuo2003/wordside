@@ -208,6 +208,12 @@ impl EntryView {
         }
     }
 
+    /// Every sense of the current part of speech with its examples open: the tallest this
+    /// part of speech gets, for the room a card above the word keeps (maintainer, 2026-11-26).
+    pub fn open_all(&mut self) {
+        self.open = (0..self.count()).collect();
+    }
+
     /// Enter: as a click on the highlighted sense, or on the first.
     pub fn toggle_current(&mut self) {
         if let Some(at) = self.current() {
@@ -686,6 +692,32 @@ mod tests {
         let mut empty = view(vec![]);
         empty.move_selection(1);
         assert_eq!(empty.active, None, "nothing to highlight");
+    }
+
+    // Catches: the room kept for a card above the word counting only some senses' examples,
+    // or senses of another part of speech.
+    #[test]
+    fn open_all_opens_every_sense_of_the_current_part_of_speech() {
+        let mut card = three();
+        card.open_all();
+        assert_eq!(card.open, BTreeSet::from([0, 1, 2]));
+        let mut mixed = view(vec![
+            definition("noun", "跑步"),
+            definition("verb", "跑"),
+            definition("verb", "经营"),
+        ]);
+        mixed.open_all();
+        assert_eq!(
+            mixed.open,
+            BTreeSet::from([0]),
+            "the noun tab has one sense"
+        );
+        mixed.select_tab(1);
+        mixed.open_all();
+        assert_eq!(mixed.open, BTreeSet::from([0, 1]), "the verb tab has two");
+        let mut empty = view(vec![]);
+        empty.open_all();
+        assert!(empty.open.is_empty());
     }
 
     #[test]
