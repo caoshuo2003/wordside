@@ -405,6 +405,39 @@ pub fn places(rows: &[&Definition]) -> Vec<Place> {
         .collect()
 }
 
+/// A phrase label in Chinese, for the common ones; any other stays as the page gives it.
+pub fn label_text(label: &str) -> String {
+    match label.trim().to_lowercase().as_str() {
+        "plural" => "复数",
+        "singular" => "单数",
+        "uncountable" => "不可数",
+        "countable" => "可数",
+        "informal" => "非正式",
+        "formal" => "正式",
+        "old-fashioned" => "过时",
+        "slang" => "俚语",
+        "disapproving" => "贬义",
+        "approving" => "褒义",
+        "humorous" => "幽默",
+        "literary" => "书面",
+        "specialized" => "专业",
+        "offensive" => "冒犯",
+        "uk" => "英式",
+        "us" => "美式",
+        "mainly uk" => "主要英式",
+        "mainly us" => "主要美式",
+        other => return other.to_owned(),
+    }
+    .to_owned()
+}
+
+/// A meaning that is only the word itself (`limit:` under `limits [plural]`): Cambridge's way
+/// of saying the phrase means what the word means here. Not worth a line of its own.
+pub fn refers_back(definition: &Definition, word: &str) -> bool {
+    let text = definition.text.trim().trim_end_matches(':').trim();
+    !definition.phrase.is_empty() && !text.is_empty() && text.eq_ignore_ascii_case(word.trim())
+}
+
 /// What “复制这条释义” puts on the clipboard: the phrase, the translation, then the English
 /// meaning, one per line; whichever is missing is left out.
 pub fn sense_text(definition: &Definition) -> String {
@@ -914,6 +947,7 @@ mod tests {
                 translation: String::new(),
                 examples: Vec::new(),
                 phrase: (*phrase).into(),
+                labels: Vec::new(),
                 group: *group,
             })
             .collect()
@@ -953,6 +987,23 @@ mod tests {
             places(&first.iter().collect::<Vec<_>>()),
             [Place::default()]
         );
+    }
+
+    // Catches: a label shown in English when it has a common Chinese name, an unknown one
+    // lost, and `limit:` under `limits` shown as if it were a meaning.
+    #[test]
+    fn labels_read_in_chinese_and_a_meaning_that_points_back_is_left_out() {
+        assert_eq!(label_text("plural"), "复数");
+        assert_eq!(label_text("Informal"), "非正式");
+        assert_eq!(label_text("Australian English"), "australian english");
+        let mut rows = phrased(&[("limits", 0)]);
+        rows[0].text = "limit: ".into();
+        assert!(refers_back(&rows[0], "limit"));
+        rows[0].text = "the outer edges of an area".into();
+        assert!(!refers_back(&rows[0], "limit"));
+        let mut plain = phrased(&[("", 0)]);
+        plain[0].text = "limit".into();
+        assert!(!refers_back(&plain[0], "limit"), "only phrases point back");
     }
 
     #[test]

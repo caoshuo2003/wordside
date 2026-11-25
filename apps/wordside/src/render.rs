@@ -1,5 +1,8 @@
 //! Lays the card out with DirectWrite and draws it with Direct2D.
-use crate::card::{places, Content, Coverage, SettingsChange, SettingsView, Sound, Verify, THEMES};
+use crate::card::{
+    label_text, places, refers_back, Content, Coverage, SettingsChange, SettingsView, Sound,
+    Verify, THEMES,
+};
 use crate::motion::{ease_out, indicator, stack, Edge, Fold};
 use crate::presentation::PronunciationChip;
 use crate::settings::Settings;
@@ -219,8 +222,9 @@ struct Piece {
     row: Option<usize>,
     /// One of that row's examples, which show only as far as the row is open.
     example: bool,
-    /// Stretches drawn in the accent colour (the looked-up word inside a phrase).
-    accents: Vec<DWRITE_TEXT_RANGE>,
+    /// Stretches drawn in another ink: the looked-up word inside a phrase in the accent
+    /// colour, the phrase's labels muted.
+    marks: Vec<(Ink, DWRITE_TEXT_RANGE)>,
 }
 
 /// Glass text's rendering for Latin lines and for lines with Chinese in them.
@@ -300,6 +304,9 @@ pub struct Frame {
     opening: Vec<f32>,
     /// Waiting for Cambridge: the placeholder bars pulse.
     pub loading: bool,
+    /// The card's height held where it was while the pointer is on it: what changes inside
+    /// scrolls or leaves room below instead of moving the head under the pointer.
+    hold: Option<f32>,
 }
 
 impl Frame {
@@ -339,8 +346,15 @@ impl Frame {
         self.opening = opening;
     }
     pub fn visible_body(&self) -> f32 {
+        if let Some(height) = self.hold {
+            return (height - self.head_h - self.bottom()).max(0.0);
+        }
         let room = (MAX_CARD - self.head_h - self.bottom()).max(MIN_BODY);
         self.content_h().min(room)
+    }
+    /// Keeps the card `height` tall whatever it holds, or lets it follow its content again.
+    pub fn set_hold(&mut self, height: Option<f32>) {
+        self.hold = height;
     }
     pub fn height(&self) -> f32 {
         self.head_h + self.visible_body() + self.bottom()
@@ -544,49 +558,66 @@ impl Builder<'_> {
             han: has_han(text),
             row: self.row,
             example: self.example,
-            accents: Vec::new(),
+            marks: Vec::new(),
         });
         Ok(size)
     }
 
-    /// A phrase row's first line: the phrase, semibold, with `word` in it in the accent colour,
-    /// then the Chinese if there is any, in the regular weight.
+    /// A phrase row's first line: the phrase, semibold, with `word` in it in the accent colour;
+    /// its labels small and muted (“limits 复数”); then the Chinese if there is any, in the
+    /// regular weight.
+    #[allow(clippy::too_many_arguments)]
     fn phrase(
         &mut self,
         phrase: &str,
+        labels: &[String],
         word: &str,
         translation: &str,
         x: f32,
         y: f32,
         width: f32,
     ) -> Result<(f32, f32)> {
-        let text = if translation.is_empty() {
-            phrase.to_owned()
-        } else {
-            format!("{phrase}  {translation}")
-        };
-        let (layout, size) =
-            self.layout(&text, width, style(15.0, true, Ink::Strong).lines(1.35))?;
         let utf16 = |s: &str| s.encode_utf16().count() as u32;
-        if !translation.is_empty() {
-            let start = utf16(phrase) + 2;
+        let labels = labels
+            .iter()
+            .map(|label| label_text(label))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut text = phrase.to_owned();
+        // Each extra part after two spaces, with its range and how it looks.
+        let mut parts = Vec::new();
+        for (part, size, ink) in [
+            (labels.as_str(), 12.5, Some(Ink::Muted)),
+            (translation, 14.5, None),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            text.push_str("  ");
             let range = DWRITE_TEXT_RANGE {
-                startPosition: start,
-                length: utf16(translation),
+                startPosition: utf16(&text),
+                length: utf16(part),
             };
+            text.push_str(part);
+            parts.push((range, size, ink));
+        }
+        let (layout, _) = self.layout(&text, width, style(15.0, true, Ink::Strong).lines(1.35))?;
+        let mut marks: Vec<(Ink, DWRITE_TEXT_RANGE)> = word_ranges(phrase, word)
+            .into_iter()
+            .map(|range| (Ink::Accent, range))
+            .collect();
+        for (range, size, ink) in parts {
             unsafe {
                 layout.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, range)?;
-                layout.SetFontSize(14.5, range)?;
+                layout.SetFontSize(size, range)?;
+            }
+            if let Some(ink) = ink {
+                marks.push((ink, range));
             }
         }
-        let accents = word_ranges(phrase, word);
-        let size = if translation.is_empty() {
-            size
-        } else {
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            unsafe { layout.GetMetrics(&mut metrics)? };
-            (metrics.widthIncludingTrailingWhitespace, metrics.height)
-        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        let size = (metrics.widthIncludingTrailingWhitespace, metrics.height);
         self.frame.pieces.push(Piece {
             layout,
             x,
@@ -596,7 +627,7 @@ impl Builder<'_> {
             han: has_han(&text),
             row: self.row,
             example: self.example,
-            accents,
+            marks,
         });
         Ok(size)
     }
@@ -1300,6 +1331,7 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
                     // meaning below explains (PRD 2.4 “短语释义”).
                     let (_, h) = b.phrase(
                         phrase,
+                        &definition.labels,
                         &view.entry.word,
                         definition.translation.trim(),
                         tx,
@@ -1307,7 +1339,9 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
                         tw,
                     )?;
                     y += h;
-                    if !meaning.is_empty() {
+                    // `limits [plural]` under limit says only “limit:”: the phrase and its
+                    // label say it all.
+                    if !meaning.is_empty() && !refers_back(definition, &view.entry.word) {
                         let (_, h) = b.text(
                             Zone::Body,
                             meaning,
@@ -1622,13 +1656,14 @@ pub fn paint(p: Paint) -> Result<()> {
             let brush = ink_of(piece.ink);
             if alpha < 1.0 {
                 brush.SetOpacity(alpha);
-                accent.SetOpacity(alpha);
             }
-            if !piece.accents.is_empty() {
-                if let Ok(effect) = accent.cast::<windows::core::IUnknown>() {
-                    for range in &piece.accents {
-                        let _ = piece.layout.SetDrawingEffect(&effect, *range);
-                    }
+            for (mark, range) in &piece.marks {
+                let ink = ink_of(*mark);
+                if alpha < 1.0 {
+                    ink.SetOpacity(alpha);
+                }
+                if let Ok(effect) = ink.cast::<windows::core::IUnknown>() {
+                    let _ = piece.layout.SetDrawingEffect(&effect, *range);
                 }
             }
             target.DrawTextLayout(
@@ -1639,7 +1674,9 @@ pub fn paint(p: Paint) -> Result<()> {
             );
             if alpha < 1.0 {
                 brush.SetOpacity(1.0);
-                accent.SetOpacity(1.0);
+                for (mark, _) in &piece.marks {
+                    ink_of(*mark).SetOpacity(1.0);
+                }
             }
         };
         // Everything in `zone` that isn't in a sense row.
@@ -1934,6 +1971,39 @@ mod tests {
             at("the runs", "run"),
             [],
             "a different word form stays plain"
+        );
+    }
+
+    // Catches: a held card still changing height with its content (the head jumping under the
+    // pointer when another part of speech is shorter or longer), and a taller content not
+    // scrolling inside the held height.
+    #[test]
+    fn a_held_card_keeps_its_height_and_scrolls_what_does_not_fit() {
+        let mut frame = Frame {
+            head_h: 100.0,
+            folds: vec![Fold {
+                closed: 60.0,
+                examples: 0.0,
+            }],
+            ..Frame::default()
+        };
+        // Free: head 100 + list (2 + 60 + 6) + bottom 8.
+        assert_eq!(frame.height(), 176.0);
+        frame.set_hold(Some(300.0));
+        assert_eq!(frame.height(), 300.0, "shorter content leaves room below");
+        assert_eq!(frame.max_scroll(), 0.0);
+        frame.folds.push(Fold {
+            closed: 400.0,
+            examples: 0.0,
+        });
+        assert_eq!(frame.height(), 300.0, "taller content doesn't grow it");
+        // List 2 + 60 + 400 + 6 = 468 in 300 - 100 - 8 = 192.
+        assert_eq!(frame.max_scroll(), 276.0);
+        frame.set_hold(None);
+        assert_eq!(
+            frame.height(),
+            MAX_CARD,
+            "free again, up to the tallest card"
         );
     }
 

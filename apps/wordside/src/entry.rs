@@ -17,6 +17,8 @@ pub struct Definition {
     pub examples: Vec<Example>,
     /// The fixed phrase this meaning explains (`set light to something`), or empty.
     pub phrase: String,
+    /// The phrase's labels as the page gives them (`plural`, `informal`, `UK`).
+    pub labels: Vec<String>,
     /// Which group of meanings it is in; meanings of one group share the number.
     pub group: usize,
 }
@@ -186,6 +188,7 @@ fn read_definition(value: &Value) -> Checked<Definition> {
         translation,
         examples,
         phrase: String::new(),
+        labels: Vec::new(),
         group: 0,
     })
 }
@@ -203,6 +206,17 @@ fn apply_senses(definitions: &mut [Definition], senses: Option<&Value>) {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        definition.labels = sense
+            .and_then(|s| s.get("labels"))
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         definition.group = sense
             .and_then(|s| s.get("group"))
             .and_then(Value::as_u64)
@@ -407,8 +421,11 @@ mod tests {
         let entry = |senses: Value| {
             read_api_entry(&json!({"entry":{"word":"light","pos":[],"definition":[definition.clone(), definition.clone()],"pronunciation":[],"senses":senses}}), "light", "en-cn").unwrap()
         };
-        let lined_up =
-            entry(json!([{"phrase":"","group":0},{"phrase":"set light to something","group":0}]));
+        let lined_up = entry(
+            json!([{"phrase":"","group":0},{"phrase":"set light to something","labels":["UK"],"group":0}]),
+        );
+        assert_eq!(lined_up.definitions[1].labels, ["UK"]);
+        assert!(lined_up.definitions[0].labels.is_empty());
         assert_eq!(lined_up.definitions[0].phrase, "");
         assert_eq!(lined_up.definitions[1].phrase, "set light to something");
         assert_eq!(lined_up.definitions[1].group, 0);

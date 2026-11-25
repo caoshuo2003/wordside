@@ -208,6 +208,8 @@ struct App {
     zoom_notches: f32,
     /// The size badge's text and when the size last changed.
     badge: Option<(IDWriteTextLayout, Instant)>,
+    /// The height a card above the word keeps while the pointer is on it (see `hold`).
+    hold: Option<f32>,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -470,6 +472,7 @@ impl App {
         if let Ok(frame) = frame {
             self.frame = frame;
         }
+        self.frame.set_hold(self.hold);
         if self.scene.opening.len() != self.frame.senses() {
             self.restart();
         }
@@ -564,6 +567,35 @@ impl App {
             self.badge = None;
         }
         moving || self.frame.loading || badge
+    }
+
+    /// A card above the word grows and shrinks from its top edge, where the head and the
+    /// part-of-speech tabs are. While the pointer is on it, its height stays: another part of
+    /// speech or opening examples scroll inside it or leave room below, so nothing moves away
+    /// from the pointer (maintainer, 2026-11-26). Below the word the top edge stays anyway.
+    fn hold(&mut self) {
+        let held = self.hold.is_some();
+        let wanted = self.mouse.is_some()
+            && self.rise.is_some()
+            && self.page.is_none()
+            && matches!(self.content, Content::Entry(_));
+        if wanted && !held {
+            let target = self.frame.height();
+            let shown = self.resize.map_or(target, |resize| resize.at(target));
+            self.resize = None;
+            self.hold = Some(shown);
+            self.frame.set_hold(self.hold);
+        } else if !wanted && held {
+            // Let go: ease from the held height to the content's.
+            let shown = self.frame.height();
+            self.hold = None;
+            self.frame.set_hold(None);
+            if (self.frame.height() - shown).abs() > 0.5 {
+                self.resize = Some(Resize::from(shown));
+            }
+            self.scene.glide.clamp(self.frame.max_scroll());
+            self.animate();
+        }
     }
 
     /// Draws the card at `scale` from now on; `save` also keeps it for the next start (not
@@ -1542,6 +1574,8 @@ impl App {
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
     fn put_away(&mut self) {
         self.guard = None;
+        self.hold = None;
+        self.frame.set_hold(None);
         if self.page.is_some() {
             self.close_settings();
         }
@@ -2005,6 +2039,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.mouse = Some(point);
                     app.keyboard = false;
                     app.follow_mouse();
+                    app.hold();
                 });
                 if entered {
                     let mut track = TRACKMOUSEEVENT {
@@ -2019,7 +2054,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with_app(|app| {
+                update_and_fit(|app| {
                     app.mouse = None;
                     if app.over_sense {
                         app.over_sense = false;
@@ -2028,6 +2063,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                         app.animate();
                     }
+                    app.hold();
                 });
                 invalidate(hwnd);
                 LRESULT(0)
@@ -2516,6 +2552,7 @@ pub fn run() -> Result<()> {
             grip_press: None,
             zoom_notches: 0.0,
             badge: None,
+            hold: None,
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));

@@ -17,12 +17,27 @@ pub fn read(html: &str, count: usize) -> Option<Value> {
     let mut groups: Vec<NodeId> = Vec::new();
     let mut senses = Vec::with_capacity(count);
     for block in blocks.nodes() {
-        let phrase = closest(block, "phrase-block")
+        let (phrase, labels) = closest(block, "phrase-block")
             .map(|phrase| {
-                let title = dom_query::Selection::from(phrase)
-                    .select(".phrase-title")
-                    .text();
-                title.split_whitespace().collect::<Vec<_>>().join(" ")
+                let head = dom_query::Selection::from(phrase);
+                let title = head.select(".phrase-title").text();
+                // Its labels, such as `[ plural ]` or `informal`: without them `limits` under
+                // limit reads as a stray word (maintainer, 2026-11-26). Not the ones of a
+                // variant in brackets, `(US run in place)`.
+                let labels: Vec<String> = head
+                    .select(".phrase-info .dgc, .phrase-info .dusage, .phrase-info .dregion")
+                    .nodes()
+                    .iter()
+                    .filter(|label| {
+                        !label
+                            .ancestors_it(None)
+                            .take_while(|n| !n.has_class("phrase-block"))
+                            .any(|n| n.has_class("dvar"))
+                    })
+                    .map(|label| tidy(&label.text()))
+                    .filter(|label| !label.is_empty())
+                    .collect();
+                (tidy(&title), labels)
             })
             .unwrap_or_default();
         // A meaning outside any sense group is a group of its own.
@@ -39,9 +54,13 @@ pub fn read(html: &str, count: usize) -> Option<Value> {
                 groups.len() - 1
             }
         };
-        senses.push(json!({"phrase": phrase, "group": group}));
+        senses.push(json!({"phrase": phrase, "labels": labels, "group": group}));
     }
     Some(Value::Array(senses))
+}
+
+fn tidy(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn closest<'a>(node: &NodeRef<'a>, class: &str) -> Option<NodeRef<'a>> {
@@ -64,18 +83,41 @@ mod tests {
           <div class="def-block ddef_block"><div class="def ddef_d db">a flame</div></div>
           <div class="pr phrase-block dphrase-block"><div class="phrase-head dphrase_h">
             <span class="phrase-title dphrase-title"><b>set light to
-              <span class="obj dobj">something</span></b></span></div>
+              <span class="obj dobj">something</span></b></span>
+            <span class="phrase-info dphrase-info"><span class="lab dlab"><span class="region dregion">UK</span></span>
+              <span class="var dvar">(<span class="lab dlab"><span class="region dregion">US</span></span>
+              <span class="v dv">set fire to</span>)</span></span></div>
             <div class="phrase-body dphrase_b">
               <div class="def-block ddef_block"><div class="def ddef_d db">to make it burn</div></div>
             </div></div>
         </div></div>
         <div class="pr dsense"><div class="sense-body dsense_b">
           <div class="pr phrase-block dphrase-block"><span class="phrase-title">run for office</span>
+            <span class="phrase-info dphrase-info"><span class="gram dgram"><a>[ <span class="gc dgc">plural</span> ]</a></span>
+              <span class="lab dlab"><span class="usage dusage">old-fashioned</span> <span class="usage dusage">informal</span></span></span>
             <div class="def-block ddef_block"><div class="def ddef_d db">to try to be elected</div></div>
           </div>
         </div></div>
         <div class="def-block ddef_block"><div class="def ddef_d db">outside any group</div></div>
       </div></body></html>"#;
+
+    // Catches: labels lost, labels of a bracketed variant shown as the phrase's own, and
+    // labels put on meanings that aren't phrases.
+    #[test]
+    fn a_phrase_keeps_its_own_labels_only() {
+        let senses = read(PAGE, 6).unwrap();
+        let labels = |index: usize| -> Vec<String> {
+            senses[index]["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|label| label.as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(labels(3), ["UK"], "not the variant's US");
+        assert_eq!(labels(4), ["plural", "old-fashioned", "informal"]);
+        assert!(labels(0).is_empty());
+    }
 
     // Catches: phrases attached to the wrong meaning, titles with the page's line breaks,
     // and meanings of one group read as separate groups (or the reverse).
