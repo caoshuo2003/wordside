@@ -44,13 +44,59 @@ mod windows_edit;
 #[cfg(windows)]
 pub(crate) mod windows_text;
 
+/// A rectangle in screen pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Where a source reported the selected word, read together with the word itself:
+/// the word's rectangle and the text field's. Either may be unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Located {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word: Option<ScreenRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<ScreenRect>,
+}
+
+/// Where to show the card for a captured word: the point the capture used (where the
+/// mouse let go, or the caret for the shortcut) and, when the source reported them, the
+/// word's and the field's rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub point: (i32, i32),
+    pub word: Option<ScreenRect>,
+    pub field: Option<ScreenRect>,
+}
+
+impl Anchor {
+    pub fn new(point: (i32, i32), located: Option<Located>) -> Self {
+        let located = located.unwrap_or_default();
+        Self {
+            point,
+            word: located.word,
+            field: located.field,
+        }
+    }
+}
+
+/// The program the word came from: its executable's file name in lower case, or empty
+/// when Windows won't say. Only for turning automatic lookup off per program; never
+/// written to the diagnostics file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceApp(pub String);
+
 /// What the window shows for a capture. Called on the window's thread.
 pub trait Card {
     /// A capture started: put away what the card showed, unless it is pinned.
     fn capture_started(&mut self, manual: bool);
-    /// Show the card for a captured word near `point` (screen pixels), without taking the
-    /// focus from the window the word came from.
-    fn captured(&mut self, word: &str, point: (i32, i32), manual: bool);
+    /// Show the card for a captured word at `anchor` (screen pixels), without taking the
+    /// focus from the window the word came from, which belongs to `source`.
+    fn captured(&mut self, word: &str, anchor: Anchor, source: SourceApp, manual: bool);
     /// The capture found nothing usable; `code` picks the notice.
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool);
     /// Clicked elsewhere, or the source went away.
@@ -172,6 +218,28 @@ mod tests {
     fn limits_clipboard() {
         assert!(selected_word(&"x".repeat(81)).is_none());
         assert!(selected_word("one two three four five six").is_none());
+    }
+    #[test]
+    fn an_anchor_without_rectangles_is_just_the_point() {
+        let anchor = Anchor::new((5, 6), None);
+        assert_eq!(
+            (anchor.point, anchor.word, anchor.field),
+            ((5, 6), None, None)
+        );
+        let field = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 30,
+        };
+        let anchor = Anchor::new(
+            (5, 6),
+            Some(Located {
+                word: None,
+                field: Some(field),
+            }),
+        );
+        assert_eq!((anchor.word, anchor.field), (None, Some(field)));
     }
     #[test]
     fn monitor_edges_and_negative_coordinates() {

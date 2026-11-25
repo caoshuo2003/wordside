@@ -60,6 +60,9 @@ pub struct ProbeResult {
     clipboard_ole_formats: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard_restore: Option<super::windows_copy::RestoreState>,
+    /// Where the source reported the word, read with it. Never part of the diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located: Option<super::Located>,
 }
 impl ProbeResult {
     fn selection(serial: u64, selection: Selection) -> Self {
@@ -74,6 +77,7 @@ impl ProbeResult {
             clipboard_failure: None,
             clipboard_ole_formats: None,
             clipboard_restore: None,
+            located: None,
         }
     }
 }
@@ -840,6 +844,7 @@ fn serve(
                             clipboard_failure,
                             clipboard_ole_formats: backup.as_ref().map(|value| value.ole_formats),
                             clipboard_restore: None,
+                            located: None,
                         }
                     }
                     super::windows_text::TextOrigin::Restore(sequence)
@@ -899,6 +904,7 @@ fn serve(
                             clipboard_failure: None,
                             clipboard_ole_formats: None,
                             clipboard_restore: None,
+                            located: None,
                         }
                     }
                     _ => {
@@ -973,6 +979,31 @@ pub fn helper_entry() -> bool {
 }
 #[cfg(test)]
 mod tests {
+    // Catches a helper protocol change that an older or newer helper can't read: a reply
+    // without `located` still parses, and one with it keeps it.
+    #[test]
+    fn located_is_optional_on_the_helper_protocol() {
+        let old: ProbeResult =
+            serde_json::from_str(r#"{"serial":3,"selection":{"kind":"word","detail":"runtime"}}"#)
+                .unwrap();
+        assert_eq!(old.located, None);
+        let mut reply = ProbeResult::selection(4, Selection::Word("runtime".into()));
+        assert!(!serde_json::to_string(&reply).unwrap().contains("located"));
+        let located = super::super::Located {
+            word: Some(super::super::ScreenRect {
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4,
+            }),
+            field: None,
+        };
+        reply.located = Some(located);
+        let back: ProbeResult =
+            serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
+        assert_eq!(back.located, Some(located));
+    }
+
     use super::super::windows_text::{tests::ExternalFixture, TextOrigin};
     use super::*;
     #[test]

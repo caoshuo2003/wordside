@@ -1,7 +1,7 @@
 //! The window, the message loop and everything that reacts to input.
 use crate::{
     audio::{self, Speaker},
-    capture::{self, shortcut, Bridge, Card},
+    capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
     card::{
         allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
         SettingsKey, SettingsView, Sound, Verify,
@@ -1440,14 +1440,14 @@ impl Card for App {
         }
     }
 
-    fn captured(&mut self, word: &str, point: (i32, i32), _manual: bool) {
+    fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, _manual: bool) {
         if self.page.is_some() {
             self.close_settings();
         }
         self.query = word.to_owned();
         self.typing = None;
         self.look_up(false, true);
-        self.show_near(point);
+        self.show_near(anchor.point);
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
