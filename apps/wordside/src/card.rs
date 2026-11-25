@@ -108,7 +108,9 @@ impl EntryView {
             tab_scroll: 0.0,
             reading_scroll: 0.0,
             active: None,
-            open: BTreeSet::from([0]),
+            // Examples start folded: open by default they made the card too long
+            // (maintainer, 2026-11-25).
+            open: BTreeSet::new(),
         }
     }
 
@@ -135,7 +137,7 @@ impl EntryView {
             // Each part of speech has readings of its own.
             self.reading_scroll = 0.0;
             self.active = None;
-            self.open = BTreeSet::from([0]);
+            self.open = BTreeSet::new();
         }
     }
 
@@ -525,10 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn a_card_opens_with_nothing_highlighted_and_the_first_examples_open() {
+    fn a_card_opens_with_nothing_highlighted_and_every_example_folded() {
         let card = three();
         assert_eq!(card.active, None);
-        assert_eq!(card.open, BTreeSet::from([0]));
+        assert_eq!(
+            card.open,
+            BTreeSet::new(),
+            "examples start folded (2026-11-25)"
+        );
     }
 
     #[test]
@@ -536,7 +542,7 @@ mod tests {
         let mut card = three();
         card.hover(2);
         assert_eq!(card.active, Some(2));
-        assert_eq!(card.open, BTreeSet::from([0]), "hovering opens nothing");
+        assert_eq!(card.open, BTreeSet::new(), "hovering opens nothing");
         card.hover(1);
         assert_eq!(card.active, Some(1));
         card.leave();
@@ -549,11 +555,13 @@ mod tests {
     fn a_click_toggles_that_sense_alone() {
         let mut card = three();
         card.click_sense(2);
-        assert_eq!(card.open, BTreeSet::from([0, 2]), "others stay as they are");
+        assert_eq!(card.open, BTreeSet::from([2]));
         assert_eq!(card.active, Some(2));
         card.click_sense(0);
-        assert_eq!(card.open, BTreeSet::from([2]));
+        assert_eq!(card.open, BTreeSet::from([0, 2]), "others stay as they are");
         card.click_sense(2);
+        assert_eq!(card.open, BTreeSet::from([0]));
+        card.click_sense(0);
         assert_eq!(card.open, BTreeSet::new(), "all shut is allowed");
         card.click_sense(9);
         assert_eq!(card.open, BTreeSet::new(), "no such sense");
@@ -610,7 +618,7 @@ mod tests {
         empty.toggle_current();
         assert_eq!(
             (empty.active, empty.open.len()),
-            (None, 1),
+            (None, 0),
             "an entry without senses keeps its default"
         );
     }
@@ -627,10 +635,7 @@ mod tests {
         card.click_sense(1);
         card.next_tab(false);
         assert_eq!(card.visible()[0].translation, "跑步");
-        assert_eq!(
-            (card.active, card.open.clone()),
-            (None, BTreeSet::from([0]))
-        );
+        assert_eq!((card.active, card.open.clone()), (None, BTreeSet::new()));
         card.next_tab(true);
         assert_eq!(card.tab, 0, "Shift+Tab goes back");
         card.next_tab(true);
