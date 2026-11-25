@@ -349,17 +349,19 @@ impl Frame {
         (if top < scroll { top } else { scroll }).clamp(0.0, self.max_scroll())
     }
     /// The scroll position that keeps sense `index` on screen, clear of the fades at the
-    /// list's edges (which go away at its ends).
-    pub fn reveal_sense(&self, index: usize, scroll: f32) -> f32 {
+    /// list's edges (which go away at its ends). `open`: as it will be with its examples
+    /// open, for a row that is opening.
+    pub fn reveal_sense(&self, index: usize, scroll: f32, open: bool) -> f32 {
         let (tops, _) = self.stacked();
-        match tops.get(index) {
-            Some(&top) => self.reveal(
-                top - FADE_TOP,
-                top + self.row_height(index) + FADE_BOTTOM,
-                scroll,
-            ),
-            None => scroll,
-        }
+        let Some(&top) = tops.get(index) else {
+            return scroll;
+        };
+        let height = if open {
+            self.folds[index].closed + self.folds[index].examples
+        } else {
+            self.row_height(index)
+        };
+        self.reveal(top - FADE_TOP, top + height + FADE_BOTTOM, scroll)
     }
     /// Where `y` (card coordinates) falls: the zone and the y inside it.
     fn zone_at(&self, y: f32, scroll: f32) -> (Zone, f32) {
@@ -1737,6 +1739,35 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_is_opening_comes_into_view_with_its_examples() {
+        let mut frame = Frame {
+            head_h: 100.0,
+            folds: vec![
+                Fold {
+                    closed: 100.0,
+                    examples: 0.0,
+                };
+                5
+            ],
+            opening: vec![0.0; 5],
+            ..Frame::default()
+        };
+        frame.folds[2].examples = 80.0;
+        // Row 2 runs 202 to 302 shut, to 382 open; 312 of list in view.
+        assert_eq!(
+            frame.reveal_sense(2, 0.0, false),
+            302.0 + FADE_BOTTOM - 312.0
+        );
+        assert_eq!(
+            frame.reveal_sense(2, 0.0, true),
+            382.0 + FADE_BOTTOM - 312.0
+        );
+        // Taller than the view: its top stays in view rather than its end.
+        frame.folds[2].examples = 400.0;
+        assert_eq!(frame.reveal_sense(2, 0.0, true), 202.0 - FADE_TOP);
+    }
+
+    #[test]
     fn a_long_list_scrolls_inside_the_tallest_card() {
         let frame = Frame {
             head_h: 100.0,
@@ -1755,20 +1786,27 @@ mod tests {
         assert_eq!(frame.visible_body(), 312.0);
         assert_eq!(frame.max_scroll(), 2.0 + 500.0 + 6.0 - 312.0);
         // The fourth row (302 to 402) comes into view clear of the bottom fade, no further.
-        assert_eq!(frame.reveal_sense(3, 0.0), 402.0 + FADE_BOTTOM - 312.0);
-        assert_eq!(frame.reveal_sense(0, 150.0), 0.0, "back up to the very top");
         assert_eq!(
-            frame.reveal_sense(1, 70.0),
+            frame.reveal_sense(3, 0.0, false),
+            402.0 + FADE_BOTTOM - 312.0
+        );
+        assert_eq!(
+            frame.reveal_sense(0, 150.0, false),
+            0.0,
+            "back up to the very top"
+        );
+        assert_eq!(
+            frame.reveal_sense(1, 70.0, false),
             70.0,
             "already clear of the fades: stays"
         );
         assert_eq!(
-            frame.reveal_sense(1, 100.0),
+            frame.reveal_sense(1, 100.0, false),
             102.0 - FADE_TOP,
             "out from under the top fade"
         );
         assert_eq!(
-            frame.reveal_sense(4, 0.0),
+            frame.reveal_sense(4, 0.0, false),
             frame.max_scroll(),
             "the last row: the end"
         );

@@ -415,6 +415,20 @@ impl App {
         self.keyboard = false;
     }
 
+    /// Sense `index` glides into view, all of its examples if they are opening.
+    fn reveal(&mut self, index: usize) {
+        let Content::Entry(view) = &self.content else {
+            return;
+        };
+        let open = view.open.contains(&index);
+        let glide = self.scene.glide;
+        let to = self.frame.reveal_sense(index, glide.target, open);
+        if to != glide.target {
+            self.scene.glide.glide_to(to, self.frame.max_scroll());
+            self.scene.scrolled();
+        }
+    }
+
     /// Something started to move: advance it frame by frame until it settles.
     fn animate(&mut self) {
         if self.clock.is_none() {
@@ -843,6 +857,7 @@ impl App {
             Action::Sense(index) => {
                 if let Content::Entry(view) = &mut self.content {
                     view.click_sense(index);
+                    self.reveal(index);
                     self.animate();
                 }
             }
@@ -886,7 +901,11 @@ impl App {
             self.open_settings();
         } else if key == VK_ESCAPE.0 {
             // Typing over a word gives the word back; otherwise Esc puts the card away.
-            let word = matches!(self.content, Content::Entry(_) | Content::Loading);
+            let word = match &self.content {
+                Content::Entry(_) | Content::Loading => true,
+                Content::Failure(failure) => !failure.word.is_empty(),
+                Content::Empty => false,
+            };
             if self.typing.is_some() && word {
                 self.typing = None;
                 self.rebuild();
@@ -904,6 +923,9 @@ impl App {
                 None => match &mut self.content {
                     Content::Entry(view) => {
                         view.toggle_current();
+                        if let Some(index) = view.active {
+                            self.reveal(index);
+                        }
                         self.animate();
                     }
                     _ => self.submit(false),
@@ -947,14 +969,8 @@ impl App {
                 return;
             }
             self.keyboard = true;
-            // The highlighted sense glides into view.
             if let Some(index) = view.active {
-                let glide = self.scene.glide;
-                let to = self.frame.reveal_sense(index, glide.target);
-                if to != glide.target {
-                    self.scene.glide.glide_to(to, self.frame.max_scroll());
-                    self.scene.scrolled();
-                }
+                self.reveal(index);
             }
             self.animate();
         }
@@ -1339,6 +1355,10 @@ impl App {
         self.stop_animating();
         self.typing = None;
         self.scene = Scene::default();
+        // Shown again, the card starts with nothing highlighted, as a new one does.
+        if let Content::Entry(view) = &mut self.content {
+            view.leave();
+        }
         self.mouse = None;
         self.over_sense = false;
         self.rise = None;
@@ -1729,9 +1749,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let step = if msg == WM_MOUSEHWHEEL { delta } else { -delta };
                         app.scroll_strip(strip, app.strip_scroll(strip) + step);
                     } else if msg == WM_MOUSEWHEEL {
+                        // A card with nothing to scroll and no senses doesn't light up.
                         let max = app.frame.max_scroll();
-                        app.scene.wheel(-notches * NOTCH, max);
-                        app.animate();
+                        if max > 0.0 || app.frame.senses() > 0 {
+                            app.scene.wheel(-notches * NOTCH, max);
+                            app.animate();
+                        }
                     }
                 });
                 invalidate(hwnd);
