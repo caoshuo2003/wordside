@@ -9,8 +9,9 @@ use crate::{
     dictionary,
     entry::{read_api_entry, Entry, LookupError},
     menu,
+    motion::Scene,
     presentation::shortcut_notice,
-    render::{self, Action, Frame, Strip, TextParams, Theme, DARK, INPUT_H, LIGHT, WIDTH},
+    render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
     service::Service,
     settings::{self, Settings},
@@ -19,7 +20,7 @@ use crate::{
 use serde_json::json;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
@@ -75,8 +76,13 @@ const CLASS: windows::core::PCWSTR = w!("WordSideCard");
 /// Its existence marks the running copy; signalling it asks that copy to show the card.
 const INSTANCE: windows::core::PCWSTR = w!("Local\\WordSide-local.wordside.dictionary.api-preview");
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Drives the hovered row's pop-up, which runs for `LIFT_TIME`.
-const LIFT_TIMER: usize = 2;
+/// Drives the card's movement (scrolling, rows fading, examples opening) while anything
+/// moves; killed as soon as all of it has settled, so a still card costs no CPU.
+const ANIM_TIMER: usize = 2;
+/// How far one wheel notch scrolls the senses, as a browser does.
+const NOTCH: f32 = 100.0;
+/// The loading bars brighten and dim once in this long.
+const PULSE: f32 = 1.2;
 /// While the audio stream is open: notices when a sound ends, and closes the stream once
 /// none has played for `SPEAKER_IDLE`.
 const SOUND_TIMER: usize = 4;
@@ -84,7 +90,6 @@ const SOUND_POLL_MS: u32 = 50;
 /// Readings clicked in quick succession share one stream; after this it closes, so the card
 /// costs nothing while it is only being read.
 const SPEAKER_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
-const LIFT_TIME: std::time::Duration = std::time::Duration::from_millis(220);
 /// Grayscale contrast for text on glass; Windows' default is 1.0. See `glass_text_params`.
 const GLASS_TEXT_CONTRAST: f32 = 1.6;
 const GLASS_TEXT_CONTRAST_LOW_DPI: f32 = 1.3;
@@ -127,12 +132,20 @@ struct App {
     frame: Frame,
     content: Content,
     query: String,
-    scroll: f32,
+    /// What the user is typing in place of the word; Enter looks it up.
+    typing: Option<String>,
+    /// The senses' scroll and everything else on the card that moves.
+    scene: Scene,
+    /// When the animation last advanced; None while nothing moves.
+    clock: Option<Instant>,
+    /// When the current lookup started, for the loading bars' pulse.
+    loading_since: Instant,
     /// Where the mouse is over the card, for the row tint; None once it leaves.
     mouse: Option<(f32, f32)>,
-    /// The row the mouse is over and when it got there, for its pop-up animation.
-    hover: Option<(i32, Instant)>,
-    /// The keyboard moved the selection last, so the selected row floats, not the hovered one.
+    /// The mouse is over a sense, so moving off it clears the highlight.
+    over_sense: bool,
+    /// The arrow keys moved the highlight last. A mouse resting on the card leaves it
+    /// there, even as the rows move under it, until the mouse itself moves.
     keyboard: bool,
     /// The button went down on a strip that scrolls: which, where, its scroll then, and
     /// whether it has moved far enough to be a drag rather than a click.
@@ -371,12 +384,102 @@ impl App {
     fn rebuild(&mut self) {
         let frame = match &self.page {
             Some(page) => render::build_settings(&self.dwrite, page, &self.settings),
-            None => render::build(&self.dwrite, &self.content, &self.query, self.pinned),
+            None => render::build(
+                &self.dwrite,
+                &self.content,
+                render::Head {
+                    typing: self.typing.as_deref(),
+                    query: &self.query,
+                },
+            ),
         };
         if let Ok(frame) = frame {
             self.frame = frame;
         }
-        self.scroll = self.scroll.clamp(0.0, self.frame.max_scroll());
+        if self.scene.opening.len() != self.frame.senses() {
+            self.restart();
+        }
+        self.frame.set_opening(self.scene.opening());
+        self.scene.glide.clamp(self.frame.max_scroll());
+    }
+
+    /// New content, another part of speech or another page: the list starts at the top,
+    /// with nothing moving.
+    fn restart(&mut self) {
+        let (count, open) = match (&self.content, &self.page) {
+            (Content::Entry(view), None) => (view.visible().len(), view.open.clone()),
+            _ => (0, BTreeSet::new()),
+        };
+        self.scene.reset(count, &open);
+        self.over_sense = false;
+        self.keyboard = false;
+    }
+
+    /// Something started to move: advance it frame by frame until it settles.
+    fn animate(&mut self) {
+        if self.clock.is_none() {
+            self.clock = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), ANIM_TIMER, 15, None);
+            }
+        }
+    }
+
+    fn stop_animating(&mut self) {
+        if self.clock.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
+            }
+        }
+    }
+
+    /// One animation frame. False once nothing moves.
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        // A late timer (the window was busy) doesn't make anything jump.
+        let dt = self
+            .clock
+            .map_or(0.0, |last| (now - last).as_secs_f32())
+            .min(0.1);
+        self.clock = Some(now);
+        if let (Content::Entry(view), None) = (&self.content, &self.page) {
+            self.scene.aim(view.active, &view.open);
+        }
+        let moving = self.scene.step(dt);
+        self.frame.set_opening(self.scene.opening());
+        self.scene.glide.clamp(self.frame.max_scroll());
+        if moving && !self.keyboard {
+            self.follow_mouse();
+        }
+        moving || self.frame.loading
+    }
+
+    /// The highlight follows the mouse: the sense under it, none once it moves off them.
+    /// Also when the rows move under a still mouse.
+    fn follow_mouse(&mut self) {
+        let Some((x, y)) = self.mouse else {
+            return;
+        };
+        let sense = self.frame.sense_at(x, y, self.scene.glide.pos);
+        let Content::Entry(view) = &mut self.content else {
+            return;
+        };
+        match sense {
+            Some(index) => {
+                let changed = view.active != Some(index);
+                view.hover(index);
+                self.over_sense = true;
+                if changed {
+                    self.animate();
+                }
+            }
+            None if self.over_sense => {
+                view.leave();
+                self.over_sense = false;
+                self.animate();
+            }
+            None => {}
+        }
     }
 
     /// Scrolls a strip sideways to `to`, as far as it goes.
@@ -415,15 +518,19 @@ impl App {
         let width = (WIDTH * scale).ceil() as i32;
         let height = (self.frame.height() * scale).ceil() as i32;
         unsafe {
+            let mut bounds = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut bounds);
             let (x, y, flags) = match self.rise {
-                Some(bottom) => {
-                    let mut bounds = RECT::default();
-                    let _ = GetWindowRect(self.hwnd, &mut bounds);
-                    (bounds.left, bottom - height, SWP_NOZORDER | SWP_NOACTIVATE)
-                }
+                Some(bottom) => (bounds.left, bottom - height, SWP_NOZORDER | SWP_NOACTIVATE),
                 None => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
             };
-            let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
+            // Animation frames call this too; most of them change nothing.
+            let same = bounds.right - bounds.left == width
+                && bounds.bottom - bounds.top == height
+                && (self.rise.is_none() || bounds.top == y);
+            if !same {
+                let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
+            }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -484,12 +591,28 @@ impl App {
             glass: self.glass,
             text: self.text_params.as_ref(),
             frame: &self.frame,
-            scroll: self.scroll,
+            scroll: self.scene.glide.pos,
             mouse: self.mouse,
-            lift: self.hover.map_or(1.0, |(_, since)| {
-                since.elapsed().as_secs_f32() / LIFT_TIME.as_secs_f32()
-            }),
-            keyboard: self.keyboard,
+            tints: &self
+                .scene
+                .tint
+                .iter()
+                .map(|fade| fade.value)
+                .collect::<Vec<_>>(),
+            dims: &self
+                .scene
+                .dim
+                .iter()
+                .map(|fade| fade.value)
+                .collect::<Vec<_>>(),
+            glow: self.scene.glow.value,
+            edge: self.scene.edge.map(|(edge, fade, _)| (edge, fade.value)),
+            pulse: if self.frame.loading {
+                let turns = self.loading_since.elapsed().as_secs_f32() / PULSE;
+                0.5 + 0.5 * (turns * std::f32::consts::TAU).cos()
+            } else {
+                1.0
+            },
         });
         if let Err(error) = drawn {
             if error.code() != D2DERR_RECREATE_TARGET {
@@ -509,7 +632,7 @@ impl App {
 
     fn show_failure(&mut self, failure: FailureView) {
         self.content = Content::Failure(failure);
-        self.scroll = 0.0;
+        self.restart();
         self.rebuild();
     }
 
@@ -522,6 +645,8 @@ impl App {
     /// looked up as typed.
     fn look_up(&mut self, refresh: bool, selected: bool) {
         let Some(word) = selected_word(&self.query) else {
+            // What was typed stays in place to be corrected.
+            self.typing = Some(self.query.clone());
             self.show_failure(FailureView::invalid_input());
             return;
         };
@@ -534,8 +659,10 @@ impl App {
         let serial = self.serial;
         self.last_word = word.clone();
         self.content = Content::Loading;
-        self.scroll = 0.0;
+        self.loading_since = Instant::now();
+        self.restart();
         self.rebuild();
+        self.animate();
         let (runtime, service) = runtime();
         let service = service.clone();
         let hwnd = self.hwnd.0 as isize;
@@ -560,7 +687,6 @@ impl App {
             return;
         }
         self.task = None;
-        self.scroll = 0.0;
         // A fallback was found: the box shows what was looked up, and Retry asks for it.
         if word != self.last_word {
             self.query = word.clone();
@@ -570,6 +696,7 @@ impl App {
             Ok(entry) => Content::Entry(Box::new(EntryView::new(entry))),
             Err(error) => Content::Failure(FailureView::from_error(&error, &word)),
         };
+        self.restart();
         self.rebuild();
     }
 
@@ -690,7 +817,6 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Sound(index) => self.toggle_sound(index),
-            Action::OpenSettings => self.open_settings(),
             Action::Licenses => open_licenses(),
             Action::Settings(row, change) => {
                 if let Some(page) = &mut self.page {
@@ -704,19 +830,12 @@ impl App {
                 }
                 self.change(change);
             }
-            Action::Pin => {
-                self.pinned = !self.pinned;
-                if let Some(bridge) = &self.bridge {
-                    bridge.pinned.store(self.pinned, Ordering::SeqCst);
-                }
-                self.rebuild();
-            }
             Action::Tab(tab) => {
                 // The readings change with the tab, so whatever plays belongs to the old one.
                 self.stop_sound();
                 if let Content::Entry(view) = &mut self.content {
                     view.select_tab(tab);
-                    self.scroll = 0.0;
+                    self.restart();
                     self.rebuild();
                     self.reveal_tab();
                 }
@@ -724,8 +843,7 @@ impl App {
             Action::Sense(index) => {
                 if let Content::Entry(view) = &mut self.content {
                     view.click_sense(index);
-                    self.rebuild();
-                    self.scroll = self.frame.scroll_to_selected(self.scroll);
+                    self.animate();
                 }
             }
             Action::Suggestion(word) => {
@@ -762,18 +880,42 @@ impl App {
             }
             return;
         }
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         if ctrl && key == VK_OEM_COMMA.0 {
             self.open_settings();
-        } else if key == VK_RETURN.0 {
-            self.submit(false);
         } else if key == VK_ESCAPE.0 {
-            self.hide();
+            // Typing over a word gives the word back; otherwise Esc puts the card away.
+            let word = matches!(self.content, Content::Entry(_) | Content::Loading);
+            if self.typing.is_some() && word {
+                self.typing = None;
+                self.rebuild();
+            } else {
+                self.hide();
+            }
+        } else if key == VK_RETURN.0 {
+            match self.typing.take() {
+                Some(typed) if !typed.trim().is_empty() => {
+                    self.query = typed;
+                    self.submit(false);
+                }
+                // Nothing typed yet: nothing to look up.
+                Some(typed) => self.typing = Some(typed),
+                None => match &mut self.content {
+                    Content::Entry(view) => {
+                        view.toggle_current();
+                        self.animate();
+                    }
+                    _ => self.submit(false),
+                },
+            }
         } else if ctrl && key == u16::from(b'V') {
             self.paste();
         } else if ctrl && key == VK_BACK.0 {
-            self.query.clear();
-            self.rebuild();
+            if let Some(typed) = &mut self.typing {
+                typed.clear();
+                self.rebuild();
+            }
         } else if ctrl && key == u16::from(b'P') {
             let next = match &self.content {
                 Content::Entry(view) => view.next_sound(),
@@ -791,8 +933,8 @@ impl App {
             // The readings change with the tab, so whatever plays belongs to the old one.
             self.stop_sound();
             if let Content::Entry(view) = &mut self.content {
-                view.next_tab();
-                self.scroll = 0.0;
+                view.next_tab(shift);
+                self.restart();
                 self.rebuild();
                 self.reveal_tab();
             }
@@ -804,8 +946,17 @@ impl App {
             } else {
                 return;
             }
-            self.rebuild();
-            self.scroll = self.frame.scroll_to_selected(self.scroll);
+            self.keyboard = true;
+            // The highlighted sense glides into view.
+            if let Some(index) = view.active {
+                let glide = self.scene.glide;
+                let to = self.frame.reveal_sense(index, glide.target);
+                if to != glide.target {
+                    self.scene.glide.glide_to(to, self.frame.max_scroll());
+                    self.scene.scrolled();
+                }
+            }
+            self.animate();
         }
     }
 
@@ -814,27 +965,10 @@ impl App {
             return;
         };
         let line = text.lines().next().unwrap_or("").trim();
-        self.query.extend(line.chars().take(100));
+        let typed = self.typing.get_or_insert_with(String::new);
+        let room = 100usize.saturating_sub(typed.chars().count());
+        typed.extend(line.chars().take(room));
         self.rebuild();
-    }
-
-    /// After ↑↓ or Tab the selected row floats up, so the keyboard shows where it is without
-    /// a mark of its own; it pops again whenever it lands on another row.
-    fn keyboard_moved(&mut self, key: u16) {
-        if ![VK_UP.0, VK_DOWN.0, VK_TAB.0].contains(&key) {
-            return;
-        }
-        self.keyboard = true;
-        let top = self.frame.selected_top().map(|top| top as i32);
-        if top != self.hover.map(|(row, _)| row) {
-            self.hover = top.map(|row| (row, Instant::now()));
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), LIFT_TIMER, 15, None);
-            }
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
     }
 
     /// Hiding gives everything back: no render target, no layouts, trimmed working set.
@@ -859,14 +993,14 @@ impl App {
             let word = view.entry.word.clone();
             items.push((format!("复制“{word}”"), Some(Pick::Copy(word))));
             let row = match at {
-                None => Some(view.selected),
+                None => view.active,
                 Some(mut point) => unsafe {
                     let _ = ScreenToClient(self.hwnd, &mut point);
                     let scale = window_dpi(self.hwnd) as f32 / 96.0;
                     match self.frame.hit(
                         point.x as f32 / scale,
                         point.y as f32 / scale,
-                        self.scroll,
+                        self.scene.glide.pos,
                     ) {
                         Some(Action::Sense(index)) => Some(index),
                         _ => None,
@@ -890,6 +1024,16 @@ impl App {
         if !items.is_empty() {
             items.push((String::new(), None));
         }
+        // A fixed card stays when the focus moves on or another word is selected.
+        items.push((
+            if self.pinned {
+                "取消固定"
+            } else {
+                "固定卡片"
+            }
+            .into(),
+            Some(Pick::Pin),
+        ));
         items.push(("设置\tCtrl+,".into(), Some(Pick::Settings)));
         items
     }
@@ -901,6 +1045,12 @@ impl App {
             }
             Pick::Open(url) => self.act(Action::Open(url)),
             Pick::Settings => self.open_settings(),
+            Pick::Pin => {
+                self.pinned = !self.pinned;
+                if let Some(bridge) = &self.bridge {
+                    bridge.pinned.store(self.pinned, Ordering::SeqCst);
+                }
+            }
         }
     }
 
@@ -988,7 +1138,7 @@ impl App {
             notice,
             ..Default::default()
         });
-        self.scroll = 0.0;
+        self.restart();
         self.rebuild();
     }
 
@@ -997,7 +1147,7 @@ impl App {
             self.stop_recording();
         }
         self.page = None;
-        self.scroll = 0.0;
+        self.restart();
         self.rebuild();
     }
 
@@ -1109,6 +1259,14 @@ impl App {
 
     fn show(&mut self) {
         self.rise = None;
+        let blank = match &self.content {
+            Content::Empty => true,
+            Content::Failure(failure) => failure.word.is_empty(),
+            _ => false,
+        };
+        if blank && self.typing.is_none() {
+            self.typing = Some(String::new());
+        }
         self.rebuild();
         self.fit();
         unsafe {
@@ -1178,7 +1336,11 @@ impl App {
         self.stop_sound();
         // A hidden card plays nothing, so its audio stream closes now.
         self.speaker = None;
+        self.stop_animating();
+        self.typing = None;
+        self.scene = Scene::default();
         self.mouse = None;
+        self.over_sense = false;
         self.rise = None;
         self.target = None;
         self.frame = Frame::default();
@@ -1204,6 +1366,7 @@ impl Card for App {
             self.close_settings();
         }
         self.query = word.to_owned();
+        self.typing = None;
         self.look_up(false, true);
         self.show_near(point);
     }
@@ -1213,6 +1376,8 @@ impl Card for App {
             self.close_settings();
         }
         self.query.clear();
+        // Nothing was read, so the word's place is ready for typing one.
+        self.typing = Some(String::new());
         // The shortcut with nothing selected opens the card for typing, like the tray does.
         if manual && code == "no_selection" {
             self.content = Content::Empty;
@@ -1259,6 +1424,7 @@ enum Pick {
     Copy(String),
     Open(String),
     Settings,
+    Pin,
 }
 
 fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
@@ -1393,8 +1559,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let scale = window_dpi(hwnd) as f32 / 96.0;
                 let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 let mut over_action = false;
-                with_app(|app| over_action = app.frame.hit(x, y, app.scroll).is_some());
-                let drag = y < INPUT_H && !over_action;
+                let mut head = 0.0;
+                with_app(|app| {
+                    over_action = app.frame.hit(x, y, app.scene.glide.pos).is_some();
+                    head = app.frame.head_height();
+                });
+                // Dragged by its head, around the word: it stays where it is put.
+                let drag = y < head && !over_action;
                 LRESULT(if drag {
                     HTCAPTION as isize
                 } else {
@@ -1408,10 +1579,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let scale = window_dpi(hwnd) as f32 / 96.0;
                 let mut over_action = false;
                 with_app(|app| {
-                    over_action = app
-                        .frame
-                        .hit(point.x as f32 / scale, point.y as f32 / scale, app.scroll)
-                        .is_some()
+                    over_action = app.frame.clickable(
+                        point.x as f32 / scale,
+                        point.y as f32 / scale,
+                        app.scene.glide.pos,
+                    )
                 });
                 if let Ok(cursor) =
                     LoadCursorW(None, if over_action { IDC_HAND } else { IDC_ARROW })
@@ -1436,7 +1608,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     return LRESULT(0);
                 }
                 update_and_fit(|app| {
-                    if let Some(action) = app.frame.hit(x, y, app.scroll) {
+                    if let Some(action) = app.frame.hit(x, y, app.scene.glide.pos) {
                         app.act(action);
                     }
                 });
@@ -1450,7 +1622,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = ReleaseCapture();
                     if !dragged {
                         update_and_fit(|app| {
-                            if let Some(action) = app.frame.hit(x, y, app.scroll) {
+                            if let Some(action) = app.frame.hit(x, y, app.scene.glide.pos) {
                                 app.act(action);
                             }
                         });
@@ -1489,21 +1661,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         return;
                     }
                     app.mouse = Some(point);
-                    if app.keyboard {
-                        app.keyboard = false;
-                        app.hover = None;
-                    }
-                    // A new row under the mouse starts its pop-up; the timer drives the frames.
-                    let row = app
-                        .frame
-                        .hovered_row_top(point.0, point.1, app.scroll)
-                        .map(|top| top as i32);
-                    if row != app.hover.map(|(top, _)| top) {
-                        app.hover = row.map(|top| (top, Instant::now()));
-                        if row.is_some() {
-                            let _ = SetTimer(Some(hwnd), LIFT_TIMER, 15, None);
-                        }
-                    }
+                    app.keyboard = false;
+                    app.follow_mouse();
                 });
                 if entered {
                     let mut track = TRACKMOUSEEVENT {
@@ -1520,7 +1679,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_MOUSELEAVE => {
                 with_app(|app| {
                     app.mouse = None;
-                    app.hover = None;
+                    if app.over_sense {
+                        app.over_sense = false;
+                        if let Content::Entry(view) = &mut app.content {
+                            view.leave();
+                        }
+                        app.animate();
+                    }
                 });
                 invalidate(hwnd);
                 LRESULT(0)
@@ -1542,24 +1707,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == LIFT_TIMER => {
-                let mut running = false;
-                with_app(|app| {
-                    running = app
-                        .hover
-                        .is_some_and(|(_, since)| since.elapsed() < LIFT_TIME);
+            WM_TIMER if wparam.0 == ANIM_TIMER => {
+                update_and_fit(|app| {
+                    if !app.tick() {
+                        app.stop_animating();
+                    }
                 });
-                if !running {
-                    let _ = KillTimer(Some(hwnd), LIFT_TIMER);
-                }
                 invalidate(hwnd);
                 LRESULT(0)
             }
             // Over a strip that doesn't all fit, the wheel and a touchpad's sideways swipe
             // scroll it; elsewhere the wheel scrolls the senses.
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0 * 48.0;
+                let notches = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
                 with_app(|app| {
+                    let delta = notches * 48.0;
                     let strip = app
                         .mouse
                         .and_then(|(x, y)| app.frame.scrolling_strip_at(x, y));
@@ -1567,22 +1729,32 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let step = if msg == WM_MOUSEHWHEEL { delta } else { -delta };
                         app.scroll_strip(strip, app.strip_scroll(strip) + step);
                     } else if msg == WM_MOUSEWHEEL {
-                        app.scroll = (app.scroll - delta).clamp(0.0, app.frame.max_scroll());
+                        let max = app.frame.max_scroll();
+                        app.scene.wheel(-notches * NOTCH, max);
+                        app.animate();
                     }
                 });
                 invalidate(hwnd);
                 LRESULT(0)
             }
+            // Typing takes the word's place; Enter looks it up.
             WM_CHAR => {
                 let c = char::from_u32(wparam.0 as u32).unwrap_or('\0');
-                with_app(|app| {
+                update_and_fit(|app| {
                     if app.page.is_some() {
                         return;
                     }
                     if c == '\u{8}' {
-                        app.query.pop();
-                    } else if !c.is_control() && app.query.chars().count() < 100 {
-                        app.query.push(c);
+                        let Some(typed) = &mut app.typing else {
+                            return;
+                        };
+                        typed.pop();
+                    } else if !c.is_control() {
+                        let typed = app.typing.get_or_insert_with(String::new);
+                        if typed.chars().count() >= 100 {
+                            return;
+                        }
+                        typed.push(c);
                     } else {
                         return;
                     }
@@ -1594,7 +1766,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_KEYDOWN => {
                 let key = wparam.0 as u16;
                 update_and_fit(|app| app.key(key));
-                with_app(|app| app.keyboard_moved(key));
+                invalidate(hwnd);
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
@@ -1910,9 +2082,12 @@ pub fn run() -> Result<()> {
             frame: Frame::default(),
             content,
             query,
-            scroll: 0.0,
+            typing: None,
+            scene: Scene::default(),
+            clock: None,
+            loading_since: Instant::now(),
             mouse: None,
-            hover: None,
+            over_sense: false,
             keyboard: false,
             strip_press: None,
             pinned: false,

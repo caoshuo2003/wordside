@@ -12,6 +12,7 @@ mod entry;
 mod icon;
 mod lookup;
 mod menu;
+mod motion;
 mod presentation;
 mod render;
 mod selection_input;

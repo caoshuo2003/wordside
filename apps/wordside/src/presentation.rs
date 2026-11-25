@@ -106,16 +106,6 @@ pub fn pos_label(pos: &str) -> (String, String) {
     (zh.to_owned(), en)
 }
 
-/// Cambridge marks senses from its other dictionaries with a dataset id.
-pub fn source_label(id: &str) -> String {
-    match id.to_lowercase().as_str() {
-        "cald4" => "剑桥高阶英语".into(),
-        "cacd" => "剑桥美式英语".into(),
-        "cbed" => "剑桥商务英语".into(),
-        _ => id.to_owned(),
-    }
-}
-
 /// What a failed capture tells the user, by the capture's stable code. 0.2.0 put its input
 /// below the notice; here the input row is the card's top, hence "上方".
 pub fn capture_notice(code: &str) -> Notice {
@@ -300,14 +290,6 @@ mod tests {
             pos_label("toString"),
             ("tostring".into(), "tostring".into())
         );
-    }
-
-    #[test]
-    fn dataset_ids_read_as_dictionary_names() {
-        assert_eq!(source_label("cbed"), "剑桥商务英语");
-        assert_eq!(source_label("CALD4"), "剑桥高阶英语");
-        assert_eq!(source_label("xyz"), "xyz");
-        assert_eq!(source_label("constructor"), "constructor");
     }
 
     fn pron(pos: &str, lang: &str, pron: &str, url: &str) -> Pronunciation {

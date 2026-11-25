@@ -6,13 +6,12 @@ use crate::{
         PronunciationChip, INVALID_INPUT,
     },
 };
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PosGroup {
     pub key: String,
     pub label: String,
-    pub count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,8 +47,11 @@ pub struct EntryView {
     pub tab_scroll: f32,
     /// Likewise the readings, when they are on a line of their own and don't fit it.
     pub reading_scroll: f32,
-    pub selected: usize,
-    pub expanded: Option<usize>,
+    /// The sense under the mouse, or the one the arrow keys moved to. None when the card
+    /// opens: nothing is highlighted until the user points at something.
+    pub active: Option<usize>,
+    /// Senses whose examples are open. The first one's are, to begin with.
+    pub open: BTreeSet<usize>,
 }
 
 /// The page's own line breaks and indentation, which the parser keeps as they are
@@ -78,13 +80,8 @@ impl EntryView {
             } else {
                 label
             };
-            match groups.iter_mut().find(|group| group.key == key) {
-                Some(group) => group.count += 1,
-                None => groups.push(PosGroup {
-                    key,
-                    label,
-                    count: 1,
-                }),
+            if !groups.iter().any(|group| group.key == key) {
+                groups.push(PosGroup { key, label });
             }
         }
         let translated = entry
@@ -110,9 +107,8 @@ impl EntryView {
             tab: 0,
             tab_scroll: 0.0,
             reading_scroll: 0.0,
-            selected: 0,
-            // Examples open on request; the card first shows only the senses.
-            expanded: None,
+            active: None,
+            open: BTreeSet::from([0]),
         }
     }
 
@@ -138,36 +134,83 @@ impl EntryView {
             self.tab = tab;
             // Each part of speech has readings of its own.
             self.reading_scroll = 0.0;
-            self.selected = 0;
-            self.expanded = None;
+            self.active = None;
+            self.open = BTreeSet::from([0]);
         }
     }
 
-    pub fn next_tab(&mut self) {
-        if !self.groups.is_empty() {
-            self.select_tab((self.tab + 1) % self.groups.len());
-        }
+    fn count(&self) -> usize {
+        self.visible().len()
     }
 
-    pub fn move_selection(&mut self, delta: i32) {
-        let count = self.visible().len() as i32;
+    /// Tab, and Shift+Tab with `back`, wrapping around.
+    pub fn next_tab(&mut self, back: bool) {
+        let count = self.groups.len();
         if count > 0 {
-            self.selected = (self.selected as i32 + delta).clamp(0, count - 1) as usize;
+            self.select_tab((self.tab + if back { count - 1 } else { 1 }) % count);
         }
     }
 
-    /// A click selects the row and opens its examples; a second click closes them.
-    pub fn click_sense(&mut self, index: usize) {
-        self.selected = index;
-        self.expanded = if self.expanded == Some(index) {
-            None
-        } else {
-            Some(index)
-        };
+    /// The mouse is over sense `index`: it is highlighted, nothing else changes.
+    pub fn hover(&mut self, index: usize) {
+        if index < self.count() {
+            self.active = Some(index);
+        }
     }
 
+    /// The mouse left the senses.
+    pub fn leave(&mut self) {
+        self.active = None;
+    }
+
+    /// ↓ and ↑. With nothing highlighted, either starts from the first sense.
+    pub fn move_selection(&mut self, delta: i32) {
+        let count = self.count() as i32;
+        if count > 0 {
+            self.active = Some(match self.active {
+                None => 0,
+                Some(at) => (at as i32 + delta).clamp(0, count - 1) as usize,
+            });
+        }
+    }
+
+    /// A click opens that sense's examples, or closes them if they are open.
+    pub fn click_sense(&mut self, index: usize) {
+        if index < self.count() {
+            self.active = Some(index);
+            if !self.open.remove(&index) {
+                self.open.insert(index);
+            }
+        }
+    }
+
+    /// The highlighted sense, or the first; None without senses.
+    fn current(&mut self) -> Option<usize> {
+        if self.count() == 0 {
+            return None;
+        }
+        let at = self.active.unwrap_or(0);
+        self.active = Some(at);
+        Some(at)
+    }
+
+    /// → opens and ← closes the highlighted sense's examples, the first sense's when
+    /// nothing is highlighted.
     pub fn set_expanded(&mut self, open: bool) {
-        self.expanded = open.then_some(self.selected);
+        if let Some(at) = self.current() {
+            if open {
+                self.open.insert(at);
+            } else {
+                self.open.remove(&at);
+            }
+        }
+    }
+
+    /// Enter: as a click on the highlighted sense, or on the first.
+    pub fn toggle_current(&mut self) {
+        if let Some(at) = self.current() {
+            self.click_sense(at);
+        }
     }
 
     pub fn sound_url(&self, index: usize) -> Option<&str> {
@@ -447,71 +490,155 @@ mod tests {
         assert_eq!(sense.examples[0].translation, "你饿吗？");
     }
 
+    fn labels(card: &EntryView) -> Vec<&str> {
+        card.groups.iter().map(|g| g.label.as_str()).collect()
+    }
+
     #[test]
-    fn groups_count_senses_per_part_of_speech_ignoring_grammar_codes() {
-        let card = view(vec![
+    fn senses_are_grouped_by_part_of_speech_ignoring_grammar_codes() {
+        let mut card = view(vec![
             definition("verb", "跑"),
             definition("noun [ C ]", "跑步"),
             definition("verb [ I ]", "经营"),
         ]);
-        assert_eq!(
-            card.groups
-                .iter()
-                .map(|g| (g.label.as_str(), g.count))
-                .collect::<Vec<_>>(),
-            [("动词", 2), ("名词", 1)]
-        );
+        assert_eq!(labels(&card), ["动词", "名词"]);
         assert_eq!(card.visible().len(), 2);
+        card.next_tab(false);
+        assert_eq!(card.visible().len(), 1);
     }
 
     #[test]
     fn senses_without_a_part_of_speech_get_a_named_tab() {
         // As for "com-": a prefix sense and one Cambridge leaves unlabelled.
         let mut card = view(vec![definition("prefix", "共；同"), definition("", "公司")]);
-        assert_eq!(
-            card.groups
-                .iter()
-                .map(|g| (g.label.as_str(), g.count))
-                .collect::<Vec<_>>(),
-            [("前缀", 1), ("其他", 1)]
-        );
-        card.next_tab();
+        assert_eq!(labels(&card), ["前缀", "其他"]);
+        card.next_tab(false);
         assert_eq!(card.visible()[0].translation, "公司");
     }
 
+    fn three() -> EntryView {
+        view(vec![
+            definition("verb", "跑"),
+            definition("verb", "经营"),
+            definition("verb", "流"),
+        ])
+    }
+
     #[test]
-    fn switching_tabs_shows_only_that_part_and_resets_the_selection() {
+    fn a_card_opens_with_nothing_highlighted_and_the_first_examples_open() {
+        let card = three();
+        assert_eq!(card.active, None);
+        assert_eq!(card.open, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn pointing_only_highlights_and_leaving_clears_it() {
+        let mut card = three();
+        card.hover(2);
+        assert_eq!(card.active, Some(2));
+        assert_eq!(card.open, BTreeSet::from([0]), "hovering opens nothing");
+        card.hover(1);
+        assert_eq!(card.active, Some(1));
+        card.leave();
+        assert_eq!(card.active, None);
+        card.hover(7);
+        assert_eq!(card.active, None, "no such sense");
+    }
+
+    #[test]
+    fn a_click_toggles_that_sense_alone() {
+        let mut card = three();
+        card.click_sense(2);
+        assert_eq!(card.open, BTreeSet::from([0, 2]), "others stay as they are");
+        assert_eq!(card.active, Some(2));
+        card.click_sense(0);
+        assert_eq!(card.open, BTreeSet::from([2]));
+        card.click_sense(2);
+        assert_eq!(card.open, BTreeSet::new(), "all shut is allowed");
+        card.click_sense(9);
+        assert_eq!(card.open, BTreeSet::new(), "no such sense");
+    }
+
+    #[test]
+    fn the_arrows_start_from_the_first_sense_and_stay_inside_the_list() {
+        let mut card = three();
+        card.move_selection(1);
+        assert_eq!(
+            card.active,
+            Some(0),
+            "↓ with nothing highlighted: the first"
+        );
+        card.move_selection(1);
+        card.move_selection(1);
+        card.move_selection(1);
+        assert_eq!(card.active, Some(2), "stops at the last");
+        card.leave();
+        card.move_selection(-1);
+        assert_eq!(
+            card.active,
+            Some(0),
+            "↑ with nothing highlighted: the first too"
+        );
+        card.move_selection(-1);
+        assert_eq!(card.active, Some(0));
+        let mut empty = view(vec![]);
+        empty.move_selection(1);
+        assert_eq!(empty.active, None, "nothing to highlight");
+    }
+
+    #[test]
+    fn right_left_and_enter_act_on_the_highlighted_sense_or_the_first() {
+        let mut card = three();
+        card.set_expanded(false);
+        assert_eq!(
+            (card.active, card.open.clone()),
+            (Some(0), BTreeSet::new()),
+            "← with nothing highlighted closes the first"
+        );
+        card.set_expanded(true);
+        assert_eq!(card.open, BTreeSet::from([0]));
+        card.hover(1);
+        card.set_expanded(true);
+        card.set_expanded(true);
+        assert_eq!(card.open, BTreeSet::from([0, 1]), "→ twice is still open");
+        card.toggle_current();
+        assert_eq!(card.open, BTreeSet::from([0]));
+        card.toggle_current();
+        assert_eq!(card.open, BTreeSet::from([0, 1]));
+        let mut empty = view(vec![]);
+        empty.set_expanded(true);
+        empty.toggle_current();
+        assert_eq!(
+            (empty.active, empty.open.len()),
+            (None, 1),
+            "an entry without senses keeps its default"
+        );
+    }
+
+    #[test]
+    fn another_part_of_speech_starts_as_a_new_card() {
         let mut card = view(vec![
             definition("verb", "跑"),
             definition("verb", "经营"),
             definition("noun", "跑步"),
+            definition("adjective", "快的"),
         ]);
-        assert_eq!(card.expanded, None, "examples start closed");
-        card.move_selection(1);
-        card.set_expanded(true);
-        card.next_tab();
+        card.hover(1);
+        card.click_sense(1);
+        card.next_tab(false);
         assert_eq!(card.visible()[0].translation, "跑步");
-        assert_eq!((card.selected, card.expanded), (0, None));
-        card.next_tab();
-        assert_eq!(card.tab, 0, "tabs wrap around");
-    }
-
-    #[test]
-    fn selection_stays_inside_the_list() {
-        let mut card = view(vec![definition("verb", "跑"), definition("verb", "经营")]);
-        card.move_selection(-1);
-        assert_eq!(card.selected, 0);
-        card.move_selection(5);
-        assert_eq!(card.selected, 1);
-    }
-
-    #[test]
-    fn clicking_a_sense_toggles_its_examples() {
-        let mut card = view(vec![definition("verb", "跑"), definition("verb", "经营")]);
-        card.click_sense(1);
-        assert_eq!((card.selected, card.expanded), (1, Some(1)));
-        card.click_sense(1);
-        assert_eq!(card.expanded, None);
+        assert_eq!(
+            (card.active, card.open.clone()),
+            (None, BTreeSet::from([0]))
+        );
+        card.next_tab(true);
+        assert_eq!(card.tab, 0, "Shift+Tab goes back");
+        card.next_tab(true);
+        assert_eq!(card.tab, 2, "and wraps around");
+        card.next_tab(false);
+        assert_eq!(card.tab, 0, "Tab wraps too");
+        card.select_tab(9);
+        assert_eq!(card.tab, 0, "no such tab");
     }
 
     #[test]
@@ -584,7 +711,7 @@ mod tests {
                 ("美".into(), "/ˈrek.ɚd/".into())
             ]
         );
-        card.next_tab();
+        card.next_tab(false);
         assert_eq!(
             shown(&card),
             [
@@ -609,7 +736,7 @@ mod tests {
             [("英".into(), "/a/".into())],
             "orphans join the first tab"
         );
-        card.next_tab();
+        card.next_tab(false);
         assert_eq!(
             shown(&card),
             [("英".into(), "/a/".into())],
@@ -633,7 +760,7 @@ mod tests {
         assert_eq!(card.next_sound(), Some(1));
         card.set_sound(1, Sound::Loading);
         assert_eq!(card.next_sound(), Some(0), "wraps within the noun readings");
-        card.next_tab();
+        card.next_tab(false);
         assert_eq!(card.next_sound(), Some(2));
     }
 

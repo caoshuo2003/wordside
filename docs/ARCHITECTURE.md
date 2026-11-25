@@ -7,13 +7,14 @@
 ```mermaid
 flowchart LR
     T[托盘 / 快捷键 / 再次启动] --> A[app.rs 消息循环]
-    I[卡片里输入] --> A
+    I[卡片里打字] --> A
     A --> S[service.rs 缓存与门控]
     S --> D[dictionary/ 读取单词 API]
     D --> G[Cambridge 网页]
     S --> E[entry.rs 词条校验]
     E --> C[card.rs 卡片状态]
     C --> R[render.rs 排版与绘制]
+    M[motion.rs 滚动与动画] --> R
 ```
 
 一个进程、一个窗口，没有 WebView。启动只在托盘待命；隐藏卡片时释放绘制资源并裁剪工作集；tokio 运行时在第一次查词时才创建。
@@ -21,9 +22,10 @@ flowchart LR
 | 文件 | 责任 |
 |---|---|
 | `main.rs`、`cli.rs` | 入口；`--wordside-dictionary-probe/-parse/-licenses` 不开窗口，名称和输出与 0.2.0 相同 |
-| `app.rs` | 窗口和消息循环、单实例（命名事件）、快捷键注册、玻璃效果、悬停和键盘的弹起动画、设置页和右键菜单的动作 |
-| `card.rs` | 卡片里显示什么、按键怎么走：词性分组和读音、选中与展开、发音状态、设置页的行和录制快捷键。不调用 Windows，测试直接覆盖 |
-| `render.rs` | DirectWrite 排版、命中测试、Direct2D 绘制；限高、滚动和底部渐隐 |
+| `app.rs` | 窗口和消息循环、单实例（命名事件）、快捷键注册、玻璃效果、打字换词、动画计时器（有东西在动时才开，停下就关）、设置页和右键菜单的动作（含固定卡片） |
+| `card.rs` | 卡片里显示什么、按键怎么走：词性分组和读音、高亮哪一条和哪几条的例句展开、发音状态、设置页的行和录制快捷键。不调用 Windows，测试直接覆盖 |
+| `motion.rs` | 卡片怎么动：滚轮平滑滚动、到头时边缘发亮、代替滚动条的柔光的位置、释义的高亮和变暗、例句展开时各行的位置。只有数字，测试直接覆盖 |
+| `render.rs` | DirectWrite 排版、命中测试、Direct2D 绘制；限高、上下渐隐、柔光。每条释义连同例句只排版一次，展开动画只移动位置 |
 | `settings.rs` | 读写 `%APPDATA%\local.wordside.dictionary.api-preview\settings.json`；每个字段单独读取，不认识的字段原样写回；先写临时文件再替换 |
 | `tray.rs`、`menu.rs`、`icon.rs` | 托盘图标和菜单、系统弹出菜单、代码绘制的图标（托盘现画，软件图标导出为 `assets/wordside.ico`） |
 | `audio.rs` | 只从 Cambridge 下载发音到内存，用 Media Foundation 解码、XAudio2 播放，不写磁盘；连续播放共用一条输出流，免得开头被吞 |
