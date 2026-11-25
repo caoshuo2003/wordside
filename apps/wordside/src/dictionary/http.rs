@@ -8,13 +8,27 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .tcp_keepalive(Duration::from_secs(60)).tcp_nodelay(true).gzip(true)
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let target = attempt.url();
-            if attempt.previous().len() > 5 || target.scheme() != "https" ||
-                target.host_str() != Some("dictionary.cambridge.org") || target.port_or_known_default() != Some(443) ||
-                !target.username().is_empty() || target.password().is_some() {
+            if attempt.previous().len() > 5 || !cambridge(attempt.url()) {
                 attempt.error("Unexpected Cambridge redirect")
             } else { attempt.follow() }
         }))
+}
+/// Cambridge over HTTPS on its usual port, with no credentials in the address.
+fn cambridge(target: &reqwest::Url) -> bool {
+    target.scheme() == "https"
+        && target.host_str() == Some("dictionary.cambridge.org")
+        && target.port_or_known_default() == Some(443)
+        && target.username().is_empty()
+        && target.password().is_none()
+}
+/// What an HTTP status means for a dictionary page; `None` for a page to read.
+fn status_error(status: u16) -> Option<QueryError> {
+    match status {
+        200 => None,
+        404 => Some(QueryError::not_found()),
+        403 | 429 => Some(QueryError::blocked()),
+        _ => Some(QueryError::unavailable()),
+    }
 }
 fn transport_error(error: reqwest::Error) -> QueryError {
     if error.is_timeout() {
@@ -34,11 +48,8 @@ pub async fn read_html(
     }
     let read = async {
         let mut response = client.get(url).send().await.map_err(transport_error)?;
-        match response.status().as_u16() {
-            200 => {}
-            404 => return Err(QueryError::not_found()),
-            403 | 429 => return Err(QueryError::blocked()),
-            _ => return Err(QueryError::unavailable()),
+        if let Some(error) = status_error(response.status().as_u16()) {
+            return Err(error);
         }
         if response
             .content_length()
