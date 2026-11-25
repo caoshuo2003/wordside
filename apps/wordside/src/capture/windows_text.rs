@@ -301,8 +301,10 @@ fn same_process(first: Handle, second: Handle) -> bool {
     }
 }
 /// How many raw-view elements `from_element` walks up from the selection looking for the
-/// source window before it gives up as a source mismatch.
-const ANCESTOR_LIMIT: usize = 32;
+/// source window before it gives up as a source mismatch. Chromium pages run deep: chat
+/// text in the Claude desktop app sits 36-41 levels down (measured 2026-11-25), past the
+/// 32 this used to be. Each level costs well under 1 ms, so 64 stays inside the read budget.
+const ANCESTOR_LIMIT: usize = 64;
 // Verify the unfiltered ancestor path belongs to this source before reading text.
 // Browser renderers can have a different PID from the foreground root window.
 unsafe fn from_element(
@@ -988,6 +990,105 @@ pub(crate) mod tests {
             }
         }
         drop(fixture);
+    }
+    // Catches an ancestor walk too short for deep pages: in the Claude desktop app
+    // (Chromium) chat text sits 36-41 raw-view levels below its window, so with a
+    // 32-level walk every selection there was refused as a source mismatch (2026-11-25).
+    #[test]
+    #[ignore = "live fixture: opens native windows; run by hand"]
+    fn selection_deep_below_its_window_still_belongs_to_it() {
+        const NESTED: usize = 44;
+        let _guard = NATIVE_FIXTURE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::spawn(move || unsafe {
+            let class = wide("STATIC");
+            let title = wide("WordSide-deep-selection-test");
+            // Off-screen tool/no-activate window, as in `Fixture`.
+            let root = CreateWindowExW(
+                0x08000080,
+                class.as_ptr(),
+                title.as_ptr(),
+                0x90000000,
+                -30000,
+                -30000,
+                400,
+                220,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            let mut parent = root;
+            for _ in 0..NESTED {
+                parent = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0x50000000,
+                    0,
+                    0,
+                    400,
+                    220,
+                    parent,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                assert_ne!(parent, 0);
+            }
+            let rich = LoadLibraryExW(wide("msftedit.dll").as_ptr(), 0, 0x800);
+            assert_ne!(rich, 0);
+            let edit = CreateWindowExW(
+                0,
+                wide("RICHEDIT50W").as_ptr(),
+                wide("terminal").as_ptr(),
+                0x50000804,
+                10,
+                10,
+                300,
+                60,
+                parent,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            SendMessageW(edit, 0xB1, 0, 8);
+            tx.send((root, edit, GetCurrentThreadId())).unwrap();
+            let mut message = Msg::default();
+            while GetMessageW(&mut message, 0, 0, 0) > 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            DestroyWindow(root);
+            FreeLibrary(rich);
+        });
+        let (root, edit, thread) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(root != 0 && edit != 0);
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+            {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                let element = automation
+                    .ElementFromHandle(HWND(edit as *mut c_void))
+                    .unwrap();
+                let mut trace = ProviderDiagnostics::default();
+                let result = from_element(&automation, element, root, 0, &mut trace);
+                assert_eq!(
+                    (result, trace.rejected_at),
+                    (Selection::Word("terminal".into()), None),
+                    "a selection {} windows below its top-level window must still be read; \
+                     walked {} elements",
+                    NESTED + 1,
+                    trace.ancestor_count
+                );
+            }
+            CoUninitialize();
+            PostThreadMessageW(thread, 0x12, 0, 0);
+        }
+        join.join().unwrap();
     }
     #[test]
     #[ignore = "live fixture: opens native windows; run by hand"]
