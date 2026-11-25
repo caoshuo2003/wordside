@@ -1358,6 +1358,7 @@ impl App {
             let _ = SetForegroundWindow(self.hwnd);
         }
         // Opened from the tray or the shortcut with nothing selected: no source window.
+        self.guard = None;
         self.guard = (!self.pinned)
             .then(|| dismiss_guard::start(self.hwnd, None))
             .flatten();
@@ -1370,13 +1371,13 @@ impl App {
         self.rebuild();
         if !self.pinned {
             unsafe {
-                let monitor = MonitorFromPoint(
-                    POINT {
-                        x: point.0,
-                        y: point.1,
-                    },
-                    MONITOR_DEFAULTTONEAREST,
-                );
+                // The monitor of what the card goes under: the field or the word when known
+                // (the pointer may be on another monitor after a keyboard selection).
+                let at = anchor.field.or(anchor.word).map_or(point, |rect| {
+                    ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+                });
+                let monitor =
+                    MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -1421,6 +1422,7 @@ impl App {
         let mut process = 0;
         unsafe { GetWindowThreadProcessId(source, Some(&mut process)) };
         let source = (process != 0 && process != std::process::id()).then_some(source);
+        self.guard = None;
         self.guard = (!self.pinned)
             .then(|| dismiss_guard::start(self.hwnd, source))
             .flatten();

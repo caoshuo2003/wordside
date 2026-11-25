@@ -44,16 +44,26 @@ pub fn typing(key: u32, ctrl: bool, alt: bool, win: bool) -> bool {
 /// The guard of the card on show; dropping it takes the hooks down.
 pub struct Guard {
     thread: u32,
+    generation: u64,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // Moves on first, so a hook still running can no longer act for this card.
-        GENERATION.fetch_add(1, Ordering::SeqCst);
+        // Its hooks stop acting at once; a newer guard's go on.
+        retire(&GENERATION, self.generation);
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// A new guard's generation: from now on only its hooks act.
+fn begin(current: &AtomicU64) -> u64 {
+    current.fetch_add(1, Ordering::SeqCst) + 1
+}
+/// A guard going away stops its hooks, unless a newer guard has taken over already.
+fn retire(current: &AtomicU64, mine: u64) {
+    let _ = current.compare_exchange(mine, mine + 1, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// Which guard is current; a hook acts only for its own.
@@ -90,7 +100,7 @@ fn rect_of(window: HWND) -> Option<RECT> {
 
 /// Guards the card `card` that shows a word from `source` (its top-level window), if any.
 pub fn start(card: HWND, source: Option<HWND>) -> Option<Guard> {
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = begin(&GENERATION);
     FIRED.store(false, Ordering::SeqCst);
     CARD.store(card.0 as isize, Ordering::SeqCst);
     let source = source.unwrap_or_default();
@@ -105,10 +115,14 @@ pub fn start(card: HWND, source: Option<HWND>) -> Option<Guard> {
     let (sent, thread) = std::sync::mpsc::channel();
     let source = source.0 as isize;
     std::thread::spawn(move || run(generation, HWND(source as *mut _), sent));
-    thread
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .ok()
-        .map(|thread| Guard { thread })
+    match thread.recv_timeout(std::time::Duration::from_secs(1)) {
+        Ok(thread) => Some(Guard { thread, generation }),
+        Err(_) => {
+            // No handle to stop it with: retired now, its thread quits once it gets going.
+            retire(&GENERATION, generation);
+            None
+        }
+    }
 }
 
 fn run(generation: u64, source: HWND, sent: std::sync::mpsc::Sender<u32>) {
@@ -140,9 +154,11 @@ fn run(generation: u64, source: HWND, sent: std::sync::mpsc::Sender<u32>) {
                 .filter(|hook| !hook.is_invalid())
                 .collect()
         };
-        let _ = sent.send(GetCurrentThreadId());
+        // Nobody waiting any more (it took too long), or retired meanwhile: quit at once.
+        let wanted = sent.send(GetCurrentThreadId()).is_ok()
+            && GENERATION.load(Ordering::SeqCst) == generation;
         let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+        while wanted && GetMessageW(&mut message, None, 0, 0).as_bool() {
             DispatchMessageW(&message);
         }
         for hook in window_hooks {
@@ -232,6 +248,28 @@ unsafe extern "system" fn window_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches a card shown again while showing (the tray, or the card coming back after
+    // verification) losing its guard: the new guard starts before the old one is dropped.
+    #[test]
+    fn dropping_an_old_guard_leaves_the_new_one_working() {
+        let current = AtomicU64::new(0);
+        let old = begin(&current);
+        let new = begin(&current);
+        retire(&current, old);
+        assert_eq!(
+            current.load(Ordering::SeqCst),
+            new,
+            "the new guard still acts"
+        );
+        retire(&current, new);
+        assert_ne!(
+            current.load(Ordering::SeqCst),
+            new,
+            "and stops when it goes"
+        );
+        assert_ne!(current.load(Ordering::SeqCst), old);
+    }
 
     // Catches a guard that puts the card away on the reader's own shortcuts (the lookup
     // shortcut, Ctrl+C to copy the word), on caret moves or modifiers, or that misses
