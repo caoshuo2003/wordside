@@ -6,11 +6,11 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::time::Duration;
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    WebMessageReceivedEventHandler,
+    BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
     core::*,
@@ -33,6 +33,9 @@ const LIGHT: &str = "https://dictionary.cambridge.org/robots.txt";
 const PROBE: &str = r#"(() => { const t = document.title; const check = !!document.querySelector('#challenge-form, #cf-chl-widget, #challenge-running, script[src*="challenge-platform"]') || /just a moment|请稍候/i.test(t); const site = location.origin === 'https://dictionary.cambridge.org'; const own = !!document.querySelector('#searchword, form[action*="search"]'); return site && !check && own && document.readyState === 'complete' ? 'PASSED' : 'WAIT'; })()"#;
 const PROBE_TIMER: usize = 1;
 const IDLE_TIMER: usize = 2;
+/// How long a closing browser may take to exit before the thread ends anyway.
+const EXIT_TIMER: usize = 3;
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// Closed this long after the last fetch; the pass stays in the data folder.
 const IDLE: Duration = Duration::from_secs(180);
 /// Low-memory switches for the out-of-sight browser. The visible one keeps the defaults:
@@ -43,6 +46,9 @@ static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 struct Browser {
     hwnd: HWND,
+    /// Kept to hear the browser process exit when closing.
+    environment: Option<ICoreWebView2Environment>,
+    closing: bool,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     /// The navigation to `LIGHT`, whose end says whether the pass holds.
@@ -89,6 +95,8 @@ fn run(visible: bool, scripts: bool, registered: &mut isize) -> Result<()> {
     BROWSER.with(|b| {
         *b.borrow_mut() = Some(Browser {
             hwnd,
+            environment: None,
+            closing: false,
             controller: None,
             webview: None,
             light: None,
@@ -121,8 +129,9 @@ fn run(visible: bool, scripts: bool, registered: &mut isize) -> Result<()> {
     Ok(())
 }
 
-/// A browser that just closed on the same data folder may hold it for a moment, and a
-/// new one with other switches is refused meanwhile: try again for up to about 5 s.
+/// A browser that just closed on the same data folder may hold it for a moment: a new
+/// environment may still be handed the old browser, whose controller then fails with
+/// ERROR_INVALID_STATE. Either step failing starts over, for up to about 5 s.
 fn environment(
     folder: std::path::PathBuf,
     options: ICoreWebView2EnvironmentOptions,
@@ -133,12 +142,17 @@ fn environment(
     let (again_folder, again_options) = (folder.clone(), options.clone());
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |result, environment| {
+            #[cfg(debug_assertions)]
+            eprintln!("verify: environment attempt {attempt}: {result:?}");
+            let again: Box<dyn FnOnce()> = Box::new(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                self::environment(again_folder, again_options, hwnd, scripts, attempt + 1);
+            });
             match (result, environment) {
-                (Ok(()), Some(environment)) => controller(environment, hwnd, scripts),
-                _ if attempt < 20 => {
-                    std::thread::sleep(Duration::from_millis(250));
-                    self::environment(again_folder, again_options, hwnd, scripts, attempt + 1);
+                (Ok(()), Some(environment)) => {
+                    controller(environment, hwnd, scripts, (attempt < 20).then_some(again))
                 }
+                _ if attempt < 20 => again(),
                 _ => crash(),
             }
             Ok(())
@@ -152,12 +166,17 @@ fn environment(
             &handler,
         )
     };
-    if started.is_err() {
+    if let Err(error) = started {
+        #[cfg(debug_assertions)]
+        eprintln!("verify: environment call {attempt}: {error:?}");
+        let _ = error;
         crash();
     }
 }
 
 fn crash() {
+    #[cfg(debug_assertions)]
+    eprintln!("verify: crash in {:?}", verify::phase());
     verify::dispatch(Event::Crashed);
     // `Close` may already be queued; make sure the loop ends either way.
     if let Some((hwnd, _)) = parts() {
@@ -167,16 +186,35 @@ fn crash() {
     }
 }
 
-fn controller(environment: ICoreWebView2Environment, hwnd: HWND, scripts: bool) {
+fn controller(
+    environment: ICoreWebView2Environment,
+    hwnd: HWND,
+    scripts: bool,
+    again: Option<Box<dyn FnOnce()>>,
+) {
+    let kept = environment.clone();
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |result, controller| {
+            #[cfg(debug_assertions)]
+            eprintln!("verify: controller {result:?}");
             match (result, controller) {
                 (Ok(()), Some(controller)) => {
-                    if ready(controller, hwnd, scripts).is_err() {
+                    BROWSER.with(|b| {
+                        if let Some(b) = b.borrow_mut().as_mut() {
+                            b.environment = Some(kept.clone());
+                        }
+                    });
+                    if let Err(error) = ready(controller, hwnd, scripts) {
+                        #[cfg(debug_assertions)]
+                        eprintln!("verify: ready {error:?}");
+                        let _ = error;
                         crash();
                     }
                 }
-                _ => crash(),
+                _ => match again {
+                    Some(again) => again(),
+                    None => crash(),
+                },
             }
             Ok(())
         },
@@ -268,6 +306,8 @@ fn ready(controller: ICoreWebView2Controller, hwnd: HWND, scripts: bool) -> Resu
         )?;
         webview.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(|_, _| {
+                #[cfg(debug_assertions)]
+                eprintln!("verify: process failed");
                 crash();
                 Ok(())
             })),
@@ -364,20 +404,72 @@ fn show(hwnd: HWND) {
     }
 }
 
+/// Closes the browser, then ends the thread once its process has exited (or after
+/// `EXIT_WAIT`). The next browser on the same data folder starts only after that: one
+/// started while the old process is still shutting down attaches to it and cannot make
+/// a controller (ERROR_INVALID_STATE), and keeps it from exiting.
 fn quit() {
     let taken = BROWSER.with(|b| {
-        b.borrow_mut().as_mut().map(|b| {
+        b.borrow_mut().as_mut().and_then(|b| {
+            if b.closing {
+                return None;
+            }
+            b.closing = true;
             b.webview = None;
-            (b.hwnd, b.controller.take())
+            Some((b.hwnd, b.controller.take(), b.environment.clone()))
         })
     });
-    if let Some((hwnd, controller)) = taken {
+    let Some((hwnd, controller, environment)) = taken else {
+        // Nothing was ever made, or already closing.
+        if BROWSER.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_none_or(|b| b.controller.is_none() && !b.closing)
+        }) {
+            finish();
+        }
+        return;
+    };
+    unsafe {
+        let _ = KillTimer(Some(hwnd), PROBE_TIMER);
+        let _ = KillTimer(Some(hwnd), IDLE_TIMER);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let waiting = controller.is_some()
+            && environment
+                .and_then(|e| e.cast::<ICoreWebView2Environment5>().ok())
+                .is_some_and(|e| {
+                    let mut token = 0i64;
+                    e.add_BrowserProcessExited(
+                        &BrowserProcessExitedEventHandler::create(Box::new(|_, _| {
+                            finish();
+                            Ok(())
+                        })),
+                        &mut token,
+                    )
+                    .is_ok()
+                });
+        if let Some(controller) = controller {
+            let _ = controller.Close();
+        }
+        if waiting {
+            SetTimer(Some(hwnd), EXIT_TIMER, EXIT_WAIT.as_millis() as u32, None);
+        } else {
+            finish();
+        }
+    }
+}
+
+/// The browser is gone (or never came): destroy the window and end the thread's loop.
+fn finish() {
+    let taken = BROWSER.with(|b| {
+        b.borrow_mut().as_mut().map(|b| {
+            b.environment = None;
+            b.hwnd
+        })
+    });
+    if let Some(hwnd) = taken {
         unsafe {
-            let _ = KillTimer(Some(hwnd), PROBE_TIMER);
-            let _ = KillTimer(Some(hwnd), IDLE_TIMER);
-            if let Some(controller) = controller {
-                let _ = controller.Close();
-            }
+            let _ = KillTimer(Some(hwnd), EXIT_TIMER);
             let _ = DestroyWindow(hwnd);
         }
     }
@@ -410,6 +502,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == PROBE_TIMER => {
             probe();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == EXIT_TIMER => {
+            finish();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == IDLE_TIMER => {

@@ -2023,7 +2023,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if wparam.0 == 1 {
                     update_and_fit(|app| app.verified());
                 } else {
-                    update_and_fit(|app| app.verify_ended());
+                    // Only the state changes (the button looks the same), and the card may
+                    // be hidden: nothing to lay out or resize.
+                    with_app(|app| app.verify_ended());
                 }
                 LRESULT(0)
             }
