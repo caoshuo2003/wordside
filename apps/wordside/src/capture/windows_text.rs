@@ -102,7 +102,11 @@ impl ProviderDiagnostics {
                 let element = automation
                     .ElementFromHandle(HWND(window as *mut c_void))
                     .ok()?;
-                located_in(&element, word)
+                located_in(
+                    &element,
+                    word,
+                    std::time::Instant::now() + std::time::Duration::from_millis(150),
+                )
             });
         }
         self.native_result(selection)
@@ -582,21 +586,29 @@ unsafe fn locate_range(
     })
 }
 /// Where `element`'s selection is, when that selection is still `word`: for a native
-/// RichEdit, whose own messages can't say.
-pub unsafe fn located_in(element: &IUIAutomationElement, word: &str) -> Option<Located> {
+/// RichEdit, whose own messages can't say. Gives up once `deadline` has passed.
+pub unsafe fn located_in(
+    element: &IUIAutomationElement,
+    word: &str,
+    deadline: std::time::Instant,
+) -> Option<Located> {
+    let left = || (std::time::Instant::now() < deadline).then_some(());
     let pattern = element
         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
         .ok()?;
+    left()?;
     let ranges = pattern.GetSelection().ok()?;
     if ranges.Length().ok()? != 1 {
         return None;
     }
     let range = ranges.GetElement(0).ok()?;
+    left()?;
     let text = range.GetText(101).ok()?.to_string();
     if selected_word(&text).as_deref() != Some(word) {
         return None;
     }
     let control = element.CurrentControlType().ok()?;
+    left()?;
     locate_range(&range, element, control)
 }
 // Native ranges can be read without touching the clipboard or starting UIA.
@@ -1355,10 +1367,21 @@ pub(crate) mod tests {
                 );
                 let height = (word.bottom - word.top) as f32;
                 assert!(height >= 12.0 * scale, "a line at this scale: {height} px");
+                let soon = || std::time::Instant::now() + Duration::from_secs(1);
                 assert_eq!(
-                    located_in(&element, "runtime"),
+                    located_in(&element, "runtime", soon()),
                     None,
                     "a place is only given for the same selection"
+                );
+                for run in ["first", "again"] {
+                    let started = std::time::Instant::now();
+                    assert!(located_in(&element, "terminal", soon()).is_some());
+                    println!("located_in, {run}: {:?}", started.elapsed());
+                }
+                assert_eq!(
+                    located_in(&element, "terminal", std::time::Instant::now()),
+                    None,
+                    "no time left, no place"
                 );
             }
             CoUninitialize();
