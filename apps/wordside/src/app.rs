@@ -208,8 +208,9 @@ struct App {
     zoom_notches: f32,
     /// The size badge's text and when the size last changed.
     badge: Option<(IDWriteTextLayout, Instant)>,
-    /// The height a card above the word keeps while the pointer is on it (see `hold`).
-    hold: Option<f32>,
+    /// The word line's top (screen pixels) under a card above the word whose top edge is pinned
+    /// (see `pin_top`): it may grow down to there and no further.
+    floor: Option<i32>,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -472,7 +473,7 @@ impl App {
         if let Ok(frame) = frame {
             self.frame = frame;
         }
-        self.frame.set_hold(self.hold);
+        self.apply_floor();
         if self.scene.opening.len() != self.frame.senses() {
             self.restart();
         }
@@ -569,33 +570,33 @@ impl App {
         moving || self.frame.loading || badge
     }
 
-    /// A card above the word grows and shrinks from its top edge, where the head and the
-    /// part-of-speech tabs are. While the pointer is on it, its height stays: another part of
-    /// speech or opening examples scroll inside it or leave room below, so nothing moves away
-    /// from the pointer (maintainer, 2026-11-26). Below the word the top edge stays anyway.
-    fn hold(&mut self) {
-        let held = self.hold.is_some();
-        let wanted = self.mouse.is_some()
-            && self.rise.is_some()
-            && self.page.is_none()
-            && matches!(self.content, Content::Entry(_));
-        if wanted && !held {
-            let target = self.frame.height();
-            let shown = self.resize.map_or(target, |resize| resize.at(target));
-            self.resize = None;
-            self.hold = Some(shown);
-            self.frame.set_hold(self.hold);
-        } else if !wanted && held {
-            // Let go: ease from the held height to the content's.
-            let shown = self.frame.height();
-            self.hold = None;
-            self.frame.set_hold(None);
-            if (self.frame.height() - shown).abs() > 0.5 {
-                self.resize = Some(Resize::from(shown));
-            }
-            self.scene.glide.clamp(self.frame.max_scroll());
-            self.animate();
+    /// A card above the word opens growing upwards from the word's line, so the entry fits
+    /// there as it comes in. Once the entry shows and the reader turns to it (the pointer on
+    /// it, a key), its top edge stays put, as below the word: another part of speech or
+    /// examples change it at the bottom, shrinking upwards and growing down only as far as the
+    /// word's line; what doesn't fit scrolls (maintainer, 2026-11-26: the head and the tabs
+    /// moved down from under the pointer when it shrank from the top).
+    fn pin_top(&mut self) {
+        if self.page.is_some() || !matches!(self.content, Content::Entry(_)) {
+            return;
         }
+        if let Some(bottom) = self.rise.take() {
+            self.floor = Some(bottom);
+            self.apply_floor();
+        }
+    }
+
+    /// Tells the layout how tall the card may be under a pinned top edge.
+    fn apply_floor(&mut self) {
+        let limit = self.floor.map(|floor| {
+            let mut bounds = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut bounds);
+            }
+            (floor - bounds.top).max(0) as f32 / card_px(self.hwnd)
+        });
+        self.frame.set_limit(limit);
+        self.scene.glide.clamp(self.frame.max_scroll());
     }
 
     /// Draws the card at `scale` from now on; `save` also keeps it for the next start (not
@@ -609,6 +610,7 @@ impl App {
                 let dpi = card_dpi(self.hwnd);
                 unsafe { target.SetDpi(dpi, dpi) };
             }
+            self.apply_floor();
         }
         if let Ok(layout) = render::badge_layout(&self.dwrite, &size::percent(scale)) {
             self.badge = Some((layout, Instant::now()));
@@ -1092,6 +1094,7 @@ impl App {
             }
             return;
         }
+        self.pin_top();
         let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         if ctrl && key == VK_OEM_COMMA.0 {
@@ -1486,6 +1489,7 @@ impl App {
 
     fn show(&mut self) {
         self.rise = None;
+        self.floor = None;
         let blank = match &self.content {
             Content::Empty => true,
             Content::Failure(failure) => failure.word.is_empty(),
@@ -1551,7 +1555,9 @@ impl App {
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    // Above the line, the card grows upwards from its bottom edge.
+                    // Above the line, the card grows upwards from its bottom edge until the
+                    // reader turns to it (`pin_top`).
+                    self.floor = None;
                     self.rise = placed.above.then_some(y + height);
                 }
             }
@@ -1574,8 +1580,7 @@ impl App {
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
     fn put_away(&mut self) {
         self.guard = None;
-        self.hold = None;
-        self.frame.set_hold(None);
+        self.floor = None;
         if self.page.is_some() {
             self.close_settings();
         }
@@ -1828,7 +1833,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_ERASEBKGND => LRESULT(1),
             // Dragged by its search bar: it stays where it is put.
             WM_ENTERSIZEMOVE => {
-                with_app(|app| app.rise = None);
+                with_app(|app| {
+                    app.rise = None;
+                    app.floor = None;
+                    app.apply_floor();
+                });
                 LRESULT(0)
             }
             WM_NCHITTEST => {
@@ -2039,7 +2048,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.mouse = Some(point);
                     app.keyboard = false;
                     app.follow_mouse();
-                    app.hold();
+                    app.pin_top();
                 });
                 if entered {
                     let mut track = TRACKMOUSEEVENT {
@@ -2063,7 +2072,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                         app.animate();
                     }
-                    app.hold();
                 });
                 invalidate(hwnd);
                 LRESULT(0)
@@ -2153,6 +2161,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if app.page.is_some() {
                         return;
                     }
+                    app.pin_top();
                     if c == '\u{8}' {
                         let Some(typed) = &mut app.typing else {
                             return;
@@ -2552,7 +2561,7 @@ pub fn run() -> Result<()> {
             grip_press: None,
             zoom_notches: 0.0,
             badge: None,
-            hold: None,
+            floor: None,
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -2565,6 +2574,18 @@ pub fn run() -> Result<()> {
         // the card. Development runs show their data right away.
         if development {
             with_app(|app| app.show());
+            // `--above`: the sample card behaves as one that opened above a word, growing
+            // upwards from where its tallest self would end, to check `pin_top` without a
+            // selection near the bottom of the screen.
+            if flag("--above") {
+                with_app(|app| {
+                    let mut bounds = RECT::default();
+                    let _ = GetWindowRect(app.hwnd, &mut bounds);
+                    let tallest = (render::MAX_CARD * card_px(app.hwnd)).ceil() as i32;
+                    app.rise = Some(bounds.top + tallest);
+                    app.fit();
+                });
+            }
         } else {
             // Waiting in the tray from the start: hand back what starting up touched, as
             // hiding the card would.

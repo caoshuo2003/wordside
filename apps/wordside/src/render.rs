@@ -304,9 +304,9 @@ pub struct Frame {
     opening: Vec<f32>,
     /// Waiting for Cambridge: the placeholder bars pulse.
     pub loading: bool,
-    /// The card's height held where it was while the pointer is on it: what changes inside
-    /// scrolls or leaves room below instead of moving the head under the pointer.
-    hold: Option<f32>,
+    /// The tallest the card may be here: a card above the word, its top pinned, grows down
+    /// only as far as the word's line; what doesn't fit scrolls.
+    limit: Option<f32>,
 }
 
 impl Frame {
@@ -346,15 +346,15 @@ impl Frame {
         self.opening = opening;
     }
     pub fn visible_body(&self) -> f32 {
-        if let Some(height) = self.hold {
-            return (height - self.head_h - self.bottom()).max(0.0);
-        }
-        let room = (MAX_CARD - self.head_h - self.bottom()).max(MIN_BODY);
+        let room = match self.limit {
+            Some(limit) => (limit.min(MAX_CARD) - self.head_h - self.bottom()).max(0.0),
+            None => (MAX_CARD - self.head_h - self.bottom()).max(MIN_BODY),
+        };
         self.content_h().min(room)
     }
-    /// Keeps the card `height` tall whatever it holds, or lets it follow its content again.
-    pub fn set_hold(&mut self, height: Option<f32>) {
-        self.hold = height;
+    /// The tallest the card may be, or None for the usual `MAX_CARD`.
+    pub fn set_limit(&mut self, height: Option<f32>) {
+        self.limit = height;
     }
     pub fn height(&self) -> f32 {
         self.head_h + self.visible_body() + self.bottom()
@@ -1974,11 +1974,11 @@ mod tests {
         );
     }
 
-    // Catches: a held card still changing height with its content (the head jumping under the
-    // pointer when another part of speech is shorter or longer), and a taller content not
-    // scrolling inside the held height.
+    // Catches: a card above the word growing past the word's line (covering it) when another
+    // part of speech is longer, a limited card not shrinking when it is shorter, and what
+    // doesn't fit not scrolling.
     #[test]
-    fn a_held_card_keeps_its_height_and_scrolls_what_does_not_fit() {
+    fn a_limited_card_shrinks_freely_and_scrolls_past_its_limit() {
         let mut frame = Frame {
             head_h: 100.0,
             folds: vec![Fold {
@@ -1987,23 +1987,22 @@ mod tests {
             }],
             ..Frame::default()
         };
-        // Free: head 100 + list (2 + 60 + 6) + bottom 8.
+        frame.set_limit(Some(300.0));
+        // Shorter than the limit: its own height, head 100 + list (2 + 60 + 6) + bottom 8.
         assert_eq!(frame.height(), 176.0);
-        frame.set_hold(Some(300.0));
-        assert_eq!(frame.height(), 300.0, "shorter content leaves room below");
         assert_eq!(frame.max_scroll(), 0.0);
         frame.folds.push(Fold {
             closed: 400.0,
             examples: 0.0,
         });
-        assert_eq!(frame.height(), 300.0, "taller content doesn't grow it");
+        assert_eq!(frame.height(), 300.0, "no taller than the limit");
         // List 2 + 60 + 400 + 6 = 468 in 300 - 100 - 8 = 192.
         assert_eq!(frame.max_scroll(), 276.0);
-        frame.set_hold(None);
+        frame.set_limit(None);
         assert_eq!(
             frame.height(),
             MAX_CARD,
-            "free again, up to the tallest card"
+            "unlimited: up to the tallest card"
         );
     }
 
