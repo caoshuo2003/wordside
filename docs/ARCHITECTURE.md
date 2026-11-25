@@ -36,7 +36,9 @@ flowchart LR
 | `dictionary/` | 读取单词 API，解析从 0.2.0 原样搬来。`http.rs` 取网页：先直接请求；验证过就经 WebView2 取，回来的网页按同一套规则判断（`page_reply`） |
 | `verify.rs` | Cambridge 验证的规则（纯状态机，测试覆盖）、页面里 `fetch` 的脚本和回复、查询线程和浏览器线程之间的队列。规则：网站脚本只在用户打开、显示着的窗口里运行；后台启动的一律关脚本；单词只出现在 `no-store` 的同源 `fetch` 里，不导航到词条页；收到 403/429 就关掉并忘掉这次验证 |
 | `webview.rs` | WebView2 自己的线程、窗口和消息循环：验证窗口打开首页，每秒读一次页面是否已通过；通过后关掉，换一个关脚本、省内存参数的 WebView2 停在 `robots.txt`，经它取网页和发音；数据目录在 `%LOCALAPPDATA%\local.wordside.dictionary.api-preview\WebView2` |
-| `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来 |
+| `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来；0.4.0 起读到词后再问它在屏幕上的位置（`Located`），连同来源程序名交给卡片 |
+| `placement.rs` | 卡片放哪：输入框下、那一行下 10 px，放不下放上方；没有位置按点放。纯函数，测试覆盖 |
+| `dismiss_guard.rs` | 卡片显示时才装的钩子：卡片外滚一下（吞掉）、在原窗口打字、移动原窗口都让卡片收起；收起就卸下 |
 | `shortcut.rs`、`selection_input.rs` | 快捷键文本解析；输入清理（见下文） |
 | `build.rs` | 把第三方许可清单和图标编进 exe |
 
