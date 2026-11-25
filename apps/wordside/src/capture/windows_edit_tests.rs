@@ -95,8 +95,10 @@ fn fixture_process() {
         let rich = create("RICHEDIT50W", 0x84);
         let edit = create("EDIT", 0x84);
         let password = create("EDIT", 0x20);
-        assert!(root != 0 && rich != 0 && edit != 0 && password != 0);
-        tx.send((root, rich, edit, password, GetCurrentThreadId()))
+        // A single-line field, as in a dialog or an address bar.
+        let single = create("EDIT", 0x80);
+        assert!(root != 0 && rich != 0 && edit != 0 && password != 0 && single != 0);
+        tx.send((root, rich, edit, password, single, GetCurrentThreadId()))
             .unwrap();
         let mut msg = Msg::default();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -106,8 +108,9 @@ fn fixture_process() {
         DestroyWindow(root);
         FreeLibrary(module);
     });
-    let (root, rich, edit, password, thread) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    println!("HIDDEN_EDIT {root} {rich} {edit} {password}");
+    let (root, rich, edit, password, single, thread) =
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    println!("HIDDEN_EDIT {root} {rich} {edit} {password} {single}");
     std::io::stdout().flush().unwrap();
     for line in std::io::stdin().lock().lines() {
         let value: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -118,6 +121,7 @@ fn fixture_process() {
             "rich" => rich,
             "edit" => edit,
             "password" => password,
+            "line" => single,
             _ => panic!("unknown private control"),
         };
         let text = value["text"].as_str().unwrap();
@@ -145,6 +149,7 @@ struct Fixture {
     rich: isize,
     edit: isize,
     password: isize,
+    line: isize,
 }
 impl Fixture {
     fn new() -> Self {
@@ -182,6 +187,7 @@ impl Fixture {
             rich: handles[1],
             edit: handles[2],
             password: handles[3],
+            line: handles[4],
         }
     }
     fn select(&mut self, control: &str, text: &str, start: u32, end: u32) -> isize {
@@ -205,6 +211,7 @@ impl Fixture {
             "rich" => self.rich,
             "edit" => self.edit,
             "password" => self.password,
+            "line" => self.line,
             _ => unreachable!(),
         }
     }
@@ -346,4 +353,113 @@ fn hidden_rich_edit_returns_exact_text_or_a_bounded_rejection_for_a_very_long_li
         );
         assert_eq!(range(window).unwrap(), (70_000, 70_007));
     }
+}
+/// The control's window rectangle in physical pixels, and the DPI of the monitor it is on.
+fn physical(window: isize) -> (ScreenRect, u32) {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let _physical = Awareness::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd(window), &mut rect).unwrap();
+        let monitor = MonitorFromWindow(hwnd(window), MONITOR_DEFAULTTONEAREST);
+        let (mut dpi, mut unused) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused).unwrap();
+        (
+            ScreenRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+            dpi,
+        )
+    }
+}
+// Catches a word rectangle that is missing, on the wrong line, or left in the control's
+// own coordinates: this fixture runs without DPI awareness, so on a monitor above 100% its
+// coordinates are smaller than the screen's physical pixels, which the card uses.
+#[test]
+fn hidden_edit_locates_the_selected_word_on_its_line_in_physical_pixels() {
+    unsafe {
+        let mut fixture = Fixture::new();
+        let text = "terminal one\r\nruntime two\r\nthird";
+        let window = fixture.select("edit", text, 0, 8);
+        let (selection, first) = selected_edit_located(window, fixture.root).unwrap();
+        assert_eq!(selection, Selection::Word("terminal".into()));
+        let first = first.unwrap();
+        assert_eq!(
+            first.field, None,
+            "a multi-line field is no place to put the card under"
+        );
+        let first = first.word.unwrap();
+        // "terminal one\r\n" is 14 UTF-16 units.
+        let window = fixture.select("edit", text, 14, 21);
+        let (selection, second) = selected_edit_located(window, fixture.root).unwrap();
+        assert_eq!(selection, Selection::Word("runtime".into()));
+        let second = second.unwrap().word.unwrap();
+
+        let line = first.bottom - first.top;
+        assert!(line > 0, "{first:?}");
+        assert_eq!(
+            second.top - first.top,
+            line,
+            "the second line starts where the first ends"
+        );
+        assert_eq!(second.bottom - second.top, line);
+        assert_eq!(second.left, first.left, "both words start their lines");
+        assert!(first.right > first.left && second.right > second.left);
+
+        let (field, dpi) = physical(window);
+        let logical = char_at(window, 14).unwrap().y - char_at(window, 0).unwrap().y;
+        let expected = (logical as f32 * dpi as f32 / 96.0).round() as i32;
+        assert!(
+            (line - expected).abs() <= 1,
+            "line {line} px, logical {logical} at {dpi} dpi"
+        );
+        for word in [first, second] {
+            assert!(
+                field.left <= word.left
+                    && word.right <= field.right
+                    && field.top <= word.top
+                    && word.bottom <= field.bottom,
+                "{word:?} inside {field:?}"
+            );
+        }
+    }
+}
+#[test]
+fn hidden_single_line_field_is_located_by_the_field() {
+    let mut fixture = Fixture::new();
+    let window = fixture.select("line", "find runtime here", 5, 12);
+    let (selection, located) = selected_edit_located(window, fixture.root).unwrap();
+    assert_eq!(selection, Selection::Word("runtime".into()));
+    let (field, _) = physical(window);
+    assert_eq!(
+        located,
+        Some(Located {
+            word: None,
+            field: Some(field)
+        })
+    );
+}
+#[test]
+fn hidden_rich_edit_and_non_words_report_no_place() {
+    let mut fixture = Fixture::new();
+    // RichEdit's EM_POSFROMCHAR takes a pointer; it is left to UI Automation.
+    let window = fixture.select("rich", "terminal one\r\nruntime two", 0, 8);
+    assert_eq!(
+        selected_edit_located(window, fixture.root),
+        Some((Selection::Word("terminal".into()), None))
+    );
+    let window = fixture.select("edit", "terminal one", 3, 3);
+    assert_eq!(
+        selected_edit_located(window, fixture.root),
+        Some((Selection::NoSelection, None))
+    );
+    let window = fixture.select("edit", "C:\\Users\\Admin", 0, 14);
+    assert_eq!(
+        selected_edit_located(window, fixture.root),
+        Some((Selection::InvalidWord, None))
+    );
 }
