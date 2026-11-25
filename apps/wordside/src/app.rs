@@ -10,6 +10,7 @@ use crate::{
     entry::{read_api_entry, Entry, LookupError},
     menu,
     motion::{Resize, Scene},
+    placement,
     presentation::shortcut_notice,
     render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
@@ -1352,7 +1353,8 @@ impl App {
 
     /// Puts the card beside a selection at `point` (screen pixels) and shows it without
     /// taking the focus, so typing and selecting go on where they were. A pinned card stays.
-    fn show_near(&mut self, point: (i32, i32)) {
+    fn show_near(&mut self, anchor: Anchor) {
+        let point = anchor.point;
         self.rebuild();
         if !self.pinned {
             unsafe {
@@ -1377,13 +1379,13 @@ impl App {
                         (render::MAX_CARD * scale).ceil() as i32,
                     );
                     let work = info.rcWork;
-                    let (x, y) = capture::place(
-                        point.0,
-                        point.1,
-                        width,
-                        height,
+                    let placed = placement::place(
+                        &anchor,
+                        (width, height),
                         (work.left, work.top, work.right, work.bottom),
+                        scale,
                     );
+                    let (x, y) = (placed.x, placed.y);
                     let _ = SetWindowPos(
                         self.hwnd,
                         None,
@@ -1393,7 +1395,8 @@ impl App {
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    self.rise = (y < point.1).then_some(y + height);
+                    // Above the line, the card grows upwards from its bottom edge.
+                    self.rise = placed.above.then_some(y + height);
                 }
             }
         }
@@ -1447,7 +1450,7 @@ impl Card for App {
         self.query = word.to_owned();
         self.typing = None;
         self.look_up(false, true);
-        self.show_near(anchor.point);
+        self.show_near(anchor);
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
@@ -1464,7 +1467,7 @@ impl Card for App {
             return;
         }
         self.show_failure(FailureView::capture(code));
-        self.show_near(point);
+        self.show_near(Anchor::new(point, None));
     }
 
     fn dismiss(&mut self) {

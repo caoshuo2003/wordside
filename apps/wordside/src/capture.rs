@@ -133,16 +133,6 @@ fn poll_interval(enabled: bool, popup_visible: bool) -> u64 {
         20
     }
 }
-pub fn place(x: i32, y: i32, width: i32, height: i32, work: (i32, i32, i32, i32)) -> (i32, i32) {
-    let (l, t, r, b) = work;
-    let px = (x + 14).min(r - width - 8).max(l + 8);
-    let py = if y + 18 + height > b - 8 {
-        y - height - 12
-    } else {
-        y + 18
-    };
-    (px, py.min(b - height - 8).max(t + 8))
-}
 /// Starts capturing on its own thread, with `hotkey` as written in the settings.
 pub fn start(bridge: Arc<Bridge>, hotkey: String) {
     std::thread::spawn(move || windows::run(bridge, hotkey));
@@ -240,11 +230,5 @@ mod tests {
             }),
         );
         assert_eq!((anchor.word, anchor.field), (None, Some(field)));
-    }
-    #[test]
-    fn monitor_edges_and_negative_coordinates() {
-        assert_eq!(place(1910, 1070, 480, 680, (0, 0, 1920, 1080)), (1432, 378));
-        let (x, y) = place(-1900, 100, 480, 680, (-1920, 0, 0, 1080));
-        assert!(x >= -1912 && x + 480 <= -8 && y >= 8 && y + 680 <= 1072);
     }
 }
