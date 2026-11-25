@@ -1,11 +1,21 @@
 use super::policy::selected_word;
 pub use super::selection::Selection;
+use super::{Located, ScreenRect};
 use ::windows::Win32::{
     Foundation::{HWND, POINT},
-    UI::Accessibility::{
-        IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
-        UIA_TextPatternId,
+    System::Ole::{
+        SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
+    },
+    UI::{
+        Accessibility::{
+            IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
+            UIA_TextPatternId, UIA_CONTROLTYPE_ID,
+        },
+        HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
     },
 };
 use serde::{Deserialize, Serialize};
@@ -52,6 +62,10 @@ pub struct ProviderDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected_at: Option<ProviderRejection>,
     pub ancestor_count: usize,
+    /// Where the source showed the word this read returned. Never serialized: the place
+    /// goes to the card in `ProbeResult::located`, and the diagnostics file never has it.
+    #[serde(skip)]
+    pub located: Option<Located>,
 }
 impl ProviderDiagnostics {
     fn reject(&mut self, reason: ProviderRejection) -> Selection {
@@ -68,7 +82,30 @@ impl ProviderDiagnostics {
         if !matches!(selection, Selection::SourceMismatch) {
             self.rejected_at = None;
         }
+        // A place belongs to the word read with it, and to nothing else.
+        if !matches!(selection, Selection::Word(_)) {
+            self.located = None;
+        }
         self
+    }
+    /// A native Edit read: its place, or for a RichEdit (which can't say) the place UI
+    /// Automation gives for the same selection.
+    unsafe fn native_located(
+        &mut self,
+        read: (Selection, Option<Located>),
+        automation: &IUIAutomation,
+        window: Handle,
+    ) -> Selection {
+        let (selection, located) = read;
+        if let Selection::Word(word) = &selection {
+            self.located = located.or_else(|| {
+                let element = automation
+                    .ElementFromHandle(HWND(window as *mut c_void))
+                    .ok()?;
+                located_in(&element, word)
+            });
+        }
+        self.native_result(selection)
     }
 }
 type Handle = isize;
@@ -372,16 +409,16 @@ unsafe fn from_element(
         return trace.reject(ProviderRejection::AncestorLimit);
     }
     if original_focus != 0 {
-        if let Some(selection) = super::windows_edit::selected_edit(original_focus, root) {
-            return trace.native_result(selection);
+        if let Some(read) = super::windows_edit::selected_edit_located(original_focus, root) {
+            return trace.native_located(read, automation, original_focus);
         }
     }
     let mut supported = false;
     let mut editor = false;
     for (element, native) in elements {
         if native != 0 {
-            if let Some(selection) = super::windows_edit::selected_edit(native, root) {
-                return trace.native_result(selection);
+            if let Some(read) = super::windows_edit::selected_edit_located(native, root) {
+                return trace.native_located(read, automation, native);
             }
         }
         let control = match element.CurrentControlType() {
@@ -453,15 +490,114 @@ unsafe fn from_element(
         if text.encode_utf16().count() > 100 {
             return Selection::InvalidWord;
         }
-        return selected_word(&text)
-            .map(Selection::Word)
-            .unwrap_or(Selection::InvalidWord);
+        return match selected_word(&text) {
+            Some(word) => {
+                trace.located = locate_range(&range, &element, control);
+                Selection::Word(word)
+            }
+            None => Selection::InvalidWord,
+        };
     }
     if supported {
         Selection::NoSelection
     } else {
         Selection::Unsupported
     }
+}
+/// Puts the thread in a DPI awareness context until dropped.
+struct Awareness(DPI_AWARENESS_CONTEXT);
+impl Awareness {
+    unsafe fn physical() -> Self {
+        Self(SetThreadDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ))
+    }
+}
+impl Drop for Awareness {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+/// The rectangles UI Automation gives as (left, top, width, height) quadruples: the first
+/// line's, or None when it gives none (an off-screen or collapsed range).
+fn first_line(values: &[f64]) -> Option<ScreenRect> {
+    values
+        .chunks_exact(4)
+        .find(|quad| quad[2] > 0.0 && quad[3] > 0.0)
+        .map(|quad| ScreenRect {
+            left: quad[0].round() as i32,
+            top: quad[1].round() as i32,
+            right: (quad[0] + quad[2]).round() as i32,
+            bottom: (quad[1] + quad[3]).round() as i32,
+        })
+}
+/// A field of one line or so: the card goes under the field rather than under the word.
+fn single_line(field: ScreenRect, word: ScreenRect) -> bool {
+    field.bottom - field.top < 3 * (word.bottom - word.top)
+}
+/// Where `range`, just read as a word, is on screen in physical pixels. Anything that fails
+/// leaves it unknown; nothing here changes what was read.
+unsafe fn locate_range(
+    range: &IUIAutomationTextRange,
+    element: &IUIAutomationElement,
+    control: UIA_CONTROLTYPE_ID,
+) -> Option<Located> {
+    let _physical = Awareness::physical();
+    let array = range.GetBoundingRectangles().ok()?;
+    if array.is_null() {
+        return None;
+    }
+    let values = (|| {
+        let last = SafeArrayGetUBound(array, 1).ok()?;
+        let count = usize::try_from(last + 1).ok()?;
+        let mut data = std::ptr::null_mut();
+        SafeArrayAccessData(array, &mut data).ok()?;
+        let values = std::slice::from_raw_parts(data as *const f64, count).to_vec();
+        let _ = SafeArrayUnaccessData(array);
+        Some(values)
+    })();
+    let _ = SafeArrayDestroy(array);
+    let word = first_line(&values?)?;
+    let field = if control == UIA_EditControlTypeId {
+        element
+            .CurrentBoundingRectangle()
+            .ok()
+            .map(|rect| ScreenRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            })
+            .filter(|field| single_line(*field, word))
+    } else {
+        None
+    };
+    Some(Located {
+        word: Some(word),
+        field,
+    })
+}
+/// Where `element`'s selection is, when that selection is still `word`: for a native
+/// RichEdit, whose own messages can't say.
+pub unsafe fn located_in(element: &IUIAutomationElement, word: &str) -> Option<Located> {
+    let pattern = element
+        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        .ok()?;
+    let ranges = pattern.GetSelection().ok()?;
+    if ranges.Length().ok()? != 1 {
+        return None;
+    }
+    let range = ranges.GetElement(0).ok()?;
+    let text = range.GetText(101).ok()?.to_string();
+    if selected_word(&text).as_deref() != Some(word) {
+        return None;
+    }
+    let control = element.CurrentControlType().ok()?;
+    locate_range(&range, element, control)
 }
 // Native ranges can be read without touching the clipboard or starting UIA.
 // Only a focused, same-root HWND is eligible, rechecked after the range read.
@@ -495,7 +631,10 @@ pub fn native_selection(
         if let Some(reason) = rejection() {
             return Some(trace.reject(reason));
         }
-        let selection = super::windows_edit::selected_edit(request.focus, root)?;
+        let (selection, located) = super::windows_edit::selected_edit_located(request.focus, root)?;
+        if matches!(selection, Selection::Word(_)) {
+            trace.located = located;
+        }
         Some(if let Some(reason) = rejection() {
             trace.reject(reason)
         } else {
@@ -610,6 +749,83 @@ pub fn selected_text_diagnosed(
 #[cfg(test)]
 mod semantics_tests {
     use super::*;
+    // Catches a rectangle taken from the wrong quadruple, unrounded, or from an empty
+    // first line; and a tall editor mistaken for a one-line field.
+    #[test]
+    fn the_word_is_the_first_line_ui_automation_gives() {
+        assert_eq!(first_line(&[]), None);
+        assert_eq!(first_line(&[1.0, 2.0, 3.0]), None, "not a whole quadruple");
+        assert_eq!(
+            first_line(&[10.4, 20.6, 50.0, 18.0]),
+            Some(ScreenRect {
+                left: 10,
+                top: 21,
+                right: 60,
+                bottom: 39
+            })
+        );
+        // A collapsed first line, then a word wrapped over two lines: the first real one.
+        assert_eq!(
+            first_line(&[5.0, 5.0, 0.0, 18.0, 300.0, 40.0, 30.0, 18.0, 0.0, 58.0, 25.0, 18.0]),
+            Some(ScreenRect {
+                left: 300,
+                top: 40,
+                right: 330,
+                bottom: 58
+            })
+        );
+        let word = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 18,
+        };
+        let field = |height| ScreenRect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: height,
+        };
+        assert!(single_line(field(30), word));
+        assert!(single_line(field(53), word));
+        assert!(
+            !single_line(field(54), word),
+            "three lines tall is an editor"
+        );
+    }
+    // Catches the word's place leaking into capture-status.json or outliving its word.
+    #[test]
+    fn a_place_never_reaches_the_diagnostics_or_another_result() {
+        let place = Located {
+            word: Some(ScreenRect {
+                left: 1234,
+                top: 567,
+                right: 1300,
+                bottom: 590,
+            }),
+            field: None,
+        };
+        let detail = ProviderDiagnostics {
+            located: Some(place),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(
+            !json.contains("1234") && !json.contains("located"),
+            "{json}"
+        );
+        assert_eq!(
+            detail.completed(&Selection::Word("runtime".into())).located,
+            Some(place)
+        );
+        for other in [
+            Selection::NoSelection,
+            Selection::SourceMismatch,
+            Selection::InvalidWord,
+        ] {
+            assert_eq!(detail.completed(&other).located, None, "{other:?}");
+        }
+    }
     #[test]
     fn provider_trace_only_attributes_the_final_source_mismatch() {
         let mut detail = ProviderDiagnostics::default();
@@ -1089,6 +1305,64 @@ pub(crate) mod tests {
             PostThreadMessageW(thread, 0x12, 0, 0);
         }
         join.join().unwrap();
+    }
+    // Catches a RichEdit word (Notepad's kind of control) read natively but placed nowhere,
+    // or placed in the fixture's own unscaled coordinates: it runs without DPI awareness, so
+    // above 100% those are smaller than the screen's physical pixels.
+    #[test]
+    #[ignore = "live fixture: opens native windows; run by hand"]
+    fn rich_edit_word_is_located_through_ui_automation_in_physical_pixels() {
+        use ::windows::Win32::{
+            Foundation::RECT,
+            UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetWindowRect},
+        };
+        unsafe {
+            let fixture = ExternalFixture::new();
+            CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+            {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                let element = automation
+                    .ElementFromHandle(HWND(fixture.edit as *mut c_void))
+                    .unwrap();
+                let mut trace = ProviderDiagnostics::default();
+                assert_eq!(
+                    from_element(&automation, element.clone(), fixture.root, 0, &mut trace),
+                    Selection::Word("terminal".into())
+                );
+                let located = trace.located.expect("the RichEdit word has a place");
+                let word = located.word.unwrap();
+                let field = {
+                    let _physical = Awareness::physical();
+                    let mut rect = RECT::default();
+                    GetWindowRect(HWND(fixture.edit as *mut c_void), &mut rect).unwrap();
+                    rect
+                };
+                println!("word {word:?} field {field:?} located {located:?}");
+                assert!(
+                    field.left <= word.left
+                        && word.right <= field.right
+                        && field.top <= word.top
+                        && word.bottom <= field.bottom,
+                    "word {word:?} inside the control {field:?}"
+                );
+                // The fixture's control is 60 of its own pixels tall; physically that is
+                // scaled by the monitor's DPI, and the word's line is a good part of it.
+                let scale = (field.bottom - field.top) as f32 / 60.0;
+                println!(
+                    "scale {scale} dpi-for-window {}",
+                    GetDpiForWindow(HWND(fixture.edit as *mut c_void))
+                );
+                let height = (word.bottom - word.top) as f32;
+                assert!(height >= 12.0 * scale, "a line at this scale: {height} px");
+                assert_eq!(
+                    located_in(&element, "runtime"),
+                    None,
+                    "a place is only given for the same selection"
+                );
+            }
+            CoUninitialize();
+        }
     }
     #[test]
     #[ignore = "live fixture: opens native windows; run by hand"]

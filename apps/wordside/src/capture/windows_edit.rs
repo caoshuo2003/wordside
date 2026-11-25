@@ -181,13 +181,12 @@ unsafe fn rich_slice(window: Handle, start: u32, end: u32) -> Result<Vec<u16>, S
 /// None means this HWND is not a supported native text control.
 /// A recognised control with an insertion point returns NoSelection; a parent
 /// or old clipboard must not supply a retained selection for it.
+#[cfg(test)]
 pub fn selected_edit(window: Handle, source: Handle) -> Option<Selection> {
     read_edit(window, source).map(|(selection, _)| selection)
 }
 /// `selected_edit`, and for a word, where the control shows it. The word is read exactly
 /// as `selected_edit` reads it; finding its place comes after and can't change it.
-// The providers start using it in M3 ③, which hands the place on to the card.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn selected_edit_located(
     window: Handle,
     source: Handle,

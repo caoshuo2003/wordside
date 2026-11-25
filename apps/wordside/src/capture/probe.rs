@@ -914,28 +914,29 @@ fn serve(
                         if let Some(selection) = native {
                             let mut reply = ProbeResult::selection(request.serial, selection);
                             reply.native_verified = matches!(reply.selection, Selection::Word(_));
-                            reply.provider_detail = Some(detail.completed(&reply.selection));
+                            let detail = detail.completed(&reply.selection);
+                            reply.located = detail.located;
+                            // A RichEdit can't say where its selection is; UI Automation can.
+                            // Only asked once the word is read, and only for its place.
+                            if let (Selection::Word(word), None) = (&reply.selection, reply.located)
+                            {
+                                if !start_automation(&mut automation, &mut com_initialized) {
+                                    break;
+                                }
+                                reply.located = automation.as_ref().and_then(|automation| {
+                                    let element = automation
+                                        .ElementFromHandle(::windows::Win32::Foundation::HWND(
+                                            request.text.focus as *mut _,
+                                        ))
+                                        .ok()?;
+                                    super::windows_text::located_in(&element, word)
+                                });
+                            }
+                            reply.provider_detail = Some(detail);
                             reply
                         } else {
-                            if automation.is_none() {
-                                if !com_initialized {
-                                    if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                                        com_initialized = true;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if let Ok(created) = CoCreateInstance::<_, IUIAutomation>(
-                                    &CUIAutomation,
-                                    None,
-                                    CLSCTX_INPROC_SERVER,
-                                ) {
-                                    if let Ok(timed) = created.cast::<IUIAutomation2>() {
-                                        let _ = timed.SetConnectionTimeout(500);
-                                        let _ = timed.SetTransactionTimeout(500);
-                                    }
-                                    automation = Some(created);
-                                }
+                            if !start_automation(&mut automation, &mut com_initialized) {
+                                break;
                             }
                             let mut reply = ProbeResult::selection(
                                 request.serial,
@@ -948,7 +949,9 @@ fn serve(
                                     }
                                 },
                             );
-                            reply.provider_detail = Some(detail.completed(&reply.selection));
+                            let detail = detail.completed(&reply.selection);
+                            reply.located = detail.located;
+                            reply.provider_detail = Some(detail);
                             reply
                         }
                     }
@@ -969,6 +972,33 @@ fn serve(
             CoUninitialize();
         }
     }
+}
+/// Starts UI Automation in the helper once. False when COM itself won't start, which ends
+/// the helper; a failed UI Automation start leaves `automation` empty.
+unsafe fn start_automation(
+    automation: &mut Option<IUIAutomation>,
+    com_initialized: &mut bool,
+) -> bool {
+    if automation.is_some() {
+        return true;
+    }
+    if !*com_initialized {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+            *com_initialized = true;
+        } else {
+            return false;
+        }
+    }
+    if let Ok(created) =
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    {
+        if let Ok(timed) = created.cast::<IUIAutomation2>() {
+            let _ = timed.SetConnectionTimeout(500);
+            let _ = timed.SetTransactionTimeout(500);
+        }
+        *automation = Some(created);
+    }
+    true
 }
 pub fn helper_entry() -> bool {
     if std::env::args().nth(1).as_deref() != Some("--wordside-selection-helper") {
@@ -1142,6 +1172,7 @@ mod protocol_tests {
                         super::super::windows_text::ProviderRejection::UiaFocusChanged,
                     ),
                     ancestor_count: 9,
+                    located: None,
                 });
             }
             match request.text.origin {
