@@ -76,9 +76,14 @@ const CLASS: windows::core::PCWSTR = w!("WordSideCard");
 /// Its existence marks the running copy; signalling it asks that copy to show the card.
 const INSTANCE: windows::core::PCWSTR = w!("Local\\WordSide-local.wordside.dictionary.api-preview");
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Drives the card's movement (scrolling, rows fading, examples opening) while anything
-/// moves; killed as soon as all of it has settled, so a still card costs no CPU.
-const ANIM_TIMER: usize = 2;
+/// One animation frame: the card moves on a step. See `pace`.
+const WM_FRAME: u32 = WM_APP + 7;
+/// Something on the card is moving (scrolling, rows fading, examples opening).
+static ANIMATING: AtomicBool = AtomicBool::new(false);
+/// The pacing thread is running.
+static PACING: AtomicBool = AtomicBool::new(false);
+/// A frame is waiting in the queue, so a busy window doesn't pile them up.
+static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
 /// How far one wheel notch scrolls the senses, as a browser does.
 const NOTCH: f32 = 100.0;
 /// The loading bars brighten and dim once in this long.
@@ -433,18 +438,21 @@ impl App {
     fn animate(&mut self) {
         if self.clock.is_none() {
             self.clock = Some(Instant::now());
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), ANIM_TIMER, 15, None);
+            ANIMATING.store(true, Ordering::SeqCst);
+            pace(self.hwnd);
+            // The first frame goes now: the pacing thread waits for the screen to be
+            // composed, and on a still screen that may not happen until something is drawn.
+            if !FRAME_QUEUED.swap(true, Ordering::SeqCst) {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
             }
         }
     }
 
     fn stop_animating(&mut self) {
-        if self.clock.take().is_some() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
-            }
-        }
+        self.clock = None;
+        ANIMATING.store(false, Ordering::SeqCst);
     }
 
     /// One animation frame. False once nothing moves.
@@ -1420,6 +1428,36 @@ impl Card for App {
     }
 }
 
+/// Sends the card a frame each time the screen is composed, while anything moves: a timer
+/// ticks about 64 times a second whatever the screen does, which drops and doubles frames
+/// against a 60 Hz screen and wastes a fast one. The thread exists only while something
+/// moves, so a still card costs nothing.
+fn pace(hwnd: HWND) {
+    if PACING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || loop {
+        while ANIMATING.load(Ordering::SeqCst) {
+            unsafe {
+                // Without composition there is no clock to follow; 60 a second will do.
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                if !FRAME_QUEUED.swap(true, Ordering::SeqCst) {
+                    let _ =
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        PACING.store(false, Ordering::SeqCst);
+        // Something may have started moving again just as this one stopped.
+        if !ANIMATING.load(Ordering::SeqCst) || PACING.swap(true, Ordering::SeqCst) {
+            break;
+        }
+    });
+}
+
 /// Shows the third-party notices in the default text editor. They are too long for the
 /// card, so they go to a file in the temporary folder, rewritten each time.
 fn open_licenses() {
@@ -1727,13 +1765,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == ANIM_TIMER => {
+            WM_FRAME => {
+                FRAME_QUEUED.store(false, Ordering::SeqCst);
                 update_and_fit(|app| {
-                    if !app.tick() {
+                    if app.clock.is_some() && !app.tick() {
                         app.stop_animating();
                     }
                 });
+                // Drawn now rather than when the queue runs dry, so it lands on this frame.
                 invalidate(hwnd);
+                let _ = UpdateWindow(hwnd);
                 LRESULT(0)
             }
             // Over a strip that doesn't all fit, the wheel and a touchpad's sideways swipe
