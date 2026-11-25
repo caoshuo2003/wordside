@@ -208,9 +208,12 @@ struct App {
     zoom_notches: f32,
     /// The size badge's text and when the size last changed.
     badge: Option<(IDWriteTextLayout, Instant)>,
-    /// The word line's top (screen pixels) under a card above the word whose top edge is pinned
-    /// (see `pin_top`): it may grow down to there and no further.
+    /// How far down (screen pixels) a card above the word may grow once its top edge is pinned
+    /// (see `pin_top`): the bottom of the work area, past the word's line.
     floor: Option<i32>,
+    /// How tall a card above the word stays at least (DIP), so that under its pinned top there
+    /// is room for its longest part of speech (see `reserve`).
+    reserve: Option<f32>,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -242,6 +245,21 @@ fn bridge_for(hwnd: HWND, settings: &Settings, status_file: PathBuf) -> Arc<Brid
 
 fn flag(name: &str) -> bool {
     std::env::args().any(|arg| arg == name)
+}
+
+/// The lowest a card's bottom edge goes on the window's screen: the work area's bottom, less
+/// the margin the card keeps from its edges.
+fn work_bottom(hwnd: HWND) -> Option<i32> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then(|| info.rcWork.bottom - (placement::MARGIN * card_px(hwnd)).round() as i32)
+    }
 }
 
 fn option(name: &str) -> Option<String> {
@@ -473,6 +491,7 @@ impl App {
         if let Ok(frame) = frame {
             self.frame = frame;
         }
+        self.reserve();
         self.apply_floor();
         if self.scene.opening.len() != self.frame.senses() {
             self.restart();
@@ -573,17 +592,59 @@ impl App {
     /// A card above the word opens growing upwards from the word's line, so the entry fits
     /// there as it comes in. Once the entry shows and the reader turns to it (the pointer on
     /// it, a key), its top edge stays put, as below the word: another part of speech or
-    /// examples change it at the bottom, shrinking upwards and growing down only as far as the
-    /// word's line; what doesn't fit scrolls (maintainer, 2026-11-26: the head and the tabs
-    /// moved down from under the pointer when it shrank from the top).
+    /// examples change it at the bottom, shrinking upwards (maintainer, 2026-11-26: the head
+    /// and the tabs moved down from under the pointer when it shrank from the top). Growing,
+    /// it goes down over the word's line as far as the work area lets it, as a card below the
+    /// word does; only what doesn't fit there scrolls (the same day: kept above the line it
+    /// stayed as flat as the part of speech it opened on, “太扁了”, and had to be dragged).
     fn pin_top(&mut self) {
         if self.page.is_some() || !matches!(self.content, Content::Entry(_)) {
             return;
         }
         if let Some(bottom) = self.rise.take() {
-            self.floor = Some(bottom);
+            self.floor = Some(work_bottom(self.hwnd).unwrap_or(bottom).max(bottom));
             self.apply_floor();
         }
+    }
+
+    /// How tall the card would be on its longest part of speech, as far as `MAX_CARD`.
+    fn tallest(&self) -> Option<f32> {
+        let Content::Entry(view) = &self.content else {
+            return None;
+        };
+        let head = || render::Head {
+            typing: self.typing.as_deref(),
+            query: &self.query,
+        };
+        (0..view.groups.len())
+            .filter_map(|tab| {
+                let mut other = (**view).clone();
+                other.select_tab(tab);
+                render::build(&self.dwrite, &Content::Entry(Box::new(other)), head())
+                    .ok()
+                    .map(|frame| frame.height())
+            })
+            .reduce(f32::max)
+    }
+
+    /// Pinned, a card above the word grows down past the word's line (see `pin_top`), but a
+    /// word near the bottom of the screen leaves little room there. So a card above the word
+    /// opens tall enough that its top sits where its longest part of speech still fits above
+    /// the work area's bottom: room left below a shorter one only when there is no other way
+    /// (maintainer, 2026-11-26: “太扁了”, but “也不能说最小高度”). It keeps that room once
+    /// pinned, until the reader picks another part of speech: from there on it follows what it
+    /// shows, shrinking upwards, the room below its top kept.
+    fn reserve(&mut self) {
+        if let Some(rise) = self.rise {
+            let below = work_bottom(self.hwnd).map_or(0, |bottom| (bottom - rise).max(0));
+            let below = below as f32 / card_px(self.hwnd);
+            self.reserve = self
+                .tallest()
+                .and_then(|tallest| placement::least_above(tallest, below));
+        } else if self.floor.is_none() {
+            self.reserve = None;
+        }
+        self.frame.set_least(self.reserve);
     }
 
     /// Tells the layout how tall the card may be under a pinned top edge.
@@ -610,6 +671,8 @@ impl App {
                 let dpi = card_dpi(self.hwnd);
                 unsafe { target.SetDpi(dpi, dpi) };
             }
+            // The room below the word, counted in the card's own pixels, changes with it.
+            self.reserve();
             self.apply_floor();
         }
         if let Ok(layout) = render::badge_layout(&self.dwrite, &size::percent(scale)) {
@@ -1040,6 +1103,9 @@ impl App {
             Action::Tab(tab) => {
                 // The readings change with the tab, so whatever plays belongs to the old one.
                 self.stop_sound();
+                if self.floor.is_some() {
+                    self.reserve = None;
+                }
                 if let Content::Entry(view) = &mut self.content {
                     view.select_tab(tab);
                     self.restart();
@@ -1157,6 +1223,9 @@ impl App {
         } else if key == VK_TAB.0 {
             // The readings change with the tab, so whatever plays belongs to the old one.
             self.stop_sound();
+            if self.floor.is_some() {
+                self.reserve = None;
+            }
             if let Content::Entry(view) = &mut self.content {
                 view.next_tab(shift);
                 self.restart();
@@ -1559,6 +1628,7 @@ impl App {
                     // reader turns to it (`pin_top`).
                     self.floor = None;
                     self.rise = placed.above.then_some(y + height);
+                    self.reserve();
                 }
             }
         }
@@ -1836,6 +1906,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 with_app(|app| {
                     app.rise = None;
                     app.floor = None;
+                    app.reserve();
                     app.apply_floor();
                 });
                 LRESULT(0)
@@ -2562,6 +2633,7 @@ pub fn run() -> Result<()> {
             zoom_notches: 0.0,
             badge: None,
             floor: None,
+            reserve: None,
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -2575,15 +2647,18 @@ pub fn run() -> Result<()> {
         if development {
             with_app(|app| app.show());
             // `--above`: the sample card behaves as one that opened above a word, growing
-            // upwards from where its tallest self would end, to check `pin_top` without a
-            // selection near the bottom of the screen.
+            // upwards from the word's line, to check `pin_top` without a selection. The line
+            // sits at the bottom of the work area, or `--room` DIP above it.
             if flag("--above") {
                 with_app(|app| {
-                    let mut bounds = RECT::default();
-                    let _ = GetWindowRect(app.hwnd, &mut bounds);
-                    let tallest = (render::MAX_CARD * card_px(app.hwnd)).ceil() as i32;
-                    app.rise = Some(bounds.top + tallest);
-                    app.fit();
+                    let px = card_px(app.hwnd);
+                    let room = option("--room").and_then(|value| value.parse::<f32>().ok());
+                    if let Some(bottom) = work_bottom(app.hwnd) {
+                        let line = 2.0 * placement::HALF_LINE + room.unwrap_or(0.0);
+                        app.rise = Some(bottom - ((line + placement::GAP) * px).round() as i32);
+                        app.reserve();
+                        app.fit();
+                    }
                 });
             }
         } else {

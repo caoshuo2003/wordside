@@ -307,6 +307,9 @@ pub struct Frame {
     /// The tallest the card may be here: a card above the word, its top pinned, grows down
     /// only as far as the word's line; what doesn't fit scrolls.
     limit: Option<f32>,
+    /// The least it is, with room left below what it shows: a card above the word keeps room
+    /// for its longest part of speech, so it isn't left flat when the reader switches to it.
+    least: Option<f32>,
 }
 
 impl Frame {
@@ -350,7 +353,14 @@ impl Frame {
             Some(limit) => (limit.min(MAX_CARD) - self.head_h - self.bottom()).max(0.0),
             None => (MAX_CARD - self.head_h - self.bottom()).max(MIN_BODY),
         };
-        self.content_h().min(room)
+        let least = self
+            .least
+            .map_or(0.0, |least| least - self.head_h - self.bottom());
+        self.content_h().max(least).min(room)
+    }
+    /// The least the card is, or None to follow what it shows.
+    pub fn set_least(&mut self, height: Option<f32>) {
+        self.least = height;
     }
     /// The tallest the card may be, or None for the usual `MAX_CARD`.
     pub fn set_limit(&mut self, height: Option<f32>) {
@@ -2004,6 +2014,29 @@ mod tests {
             MAX_CARD,
             "unlimited: up to the tallest card"
         );
+    }
+
+    // Catches: a card above the word opening only as tall as its first part of speech, so a
+    // longer one is squeezed flat under the word line (maintainer, 2026-11-26), and room kept
+    // past the limit.
+    #[test]
+    fn a_card_keeps_room_for_its_longest_part_of_speech() {
+        let mut frame = Frame {
+            head_h: 100.0,
+            folds: vec![Fold {
+                closed: 60.0,
+                examples: 0.0,
+            }],
+            ..Frame::default()
+        };
+        frame.set_least(Some(330.0));
+        assert_eq!(frame.height(), 330.0, "room below a short part of speech");
+        assert_eq!(frame.max_scroll(), 0.0);
+        frame.set_limit(Some(300.0));
+        assert_eq!(frame.height(), 300.0, "never past the word line");
+        frame.set_limit(None);
+        frame.set_least(Some(900.0));
+        assert_eq!(frame.height(), MAX_CARD, "never past the tallest card");
     }
 
     #[test]

@@ -4,15 +4,15 @@
 use crate::capture::Anchor;
 
 /// Space between the line (or field) and the card, in device-independent pixels.
-const GAP: f32 = 10.0;
+pub const GAP: f32 = 10.0;
 /// With only a point to go on, the line is taken to reach this far above and below it.
-const HALF_LINE: f32 = 12.0;
+pub const HALF_LINE: f32 = 12.0;
 /// The card's text starts this far in from its edge, so it starts under the word's.
 const TEXT_INSET: f32 = 14.0;
 /// Without the word's place the card starts this far right of the point, as in 0.3.
 const POINT_OFFSET: f32 = 14.0;
 /// The card keeps this far from the edges of the work area.
-const MARGIN: f32 = 8.0;
+pub const MARGIN: f32 = 8.0;
 
 /// Where the card's top-left corner goes. `above`: the card sits above the line, so it
 /// should grow upwards from its bottom edge.
@@ -50,6 +50,15 @@ pub fn place(anchor: &Anchor, card: (i32, i32), work: (i32, i32, i32, i32), scal
     Placed { x, y, above }
 }
 
+/// How tall a card above the word opens at least, so that once its top stays put it can grow
+/// down, over the word's line, to its longest part of speech (`tallest`) within the room
+/// below its bottom edge (`below`, to the work area's bottom); None when that room is enough.
+/// Device-independent pixels.
+pub fn least_above(tallest: f32, below: f32) -> Option<f32> {
+    let least = tallest - below;
+    (least > 0.0).then_some(least)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +89,17 @@ mod tests {
             field: None,
         }
     }
+    // Catches: a card above the word kept at its longest part of speech's height however much
+    // room there is to grow down (a blank card where none was needed), or kept at its own
+    // height with no room (squeezed flat when the reader switches).
+    #[test]
+    fn a_card_above_reserves_only_what_the_room_below_lacks() {
+        assert_eq!(least_above(420.0, 0.0), Some(420.0), "no room: all of it");
+        assert_eq!(least_above(420.0, 150.0), Some(270.0), "420 − 150");
+        assert_eq!(least_above(300.0, 300.0), None, "just enough");
+        assert_eq!(least_above(300.0, 500.0), None);
+    }
+
     fn placed(x: i32, y: i32, above: bool) -> Placed {
         Placed { x, y, above }
     }
