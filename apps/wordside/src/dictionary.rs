@@ -3,6 +3,8 @@
 mod http;
 #[path = "dictionary/parser.rs"]
 pub mod parser;
+#[path = "dictionary/senses.rs"]
+mod senses;
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -88,6 +90,15 @@ fn browser_page(reply: Result<Reply, Failure>) -> Result<String, QueryError> {
         Ok(_) | Err(Failure::Gone) => Err(QueryError::unavailable()),
         Err(Failure::Timeout) => Err(QueryError::timeout()),
     }
+}
+
+/// Adds `senses` (see `senses.rs`) to a parsed entry, when the page lines up with it.
+fn with_senses(mut entry: Value, html: &str) -> Value {
+    let count = entry["definition"].as_array().map_or(0, Vec::len);
+    if let Some(senses) = senses::read(html, count) {
+        entry["senses"] = senses;
+    }
+    entry
 }
 
 pub struct Backend {
@@ -182,8 +193,12 @@ impl Backend {
             Ok(html) => {
                 // CPU-only, bounded HTML work runs away from the webview/async executor.
                 // Keep the slot inside the closure if its caller cancels while parsing.
-                let parsing =
-                    tokio::task::spawn_blocking(move || (parser::parse_page(&html), permit));
+                // The phrase and group of each meaning are read beside the parser, which stays
+                // as it is; they go into the entry under `senses`.
+                let parsing = tokio::task::spawn_blocking(move || {
+                    let parsed = parser::parse_page(&html).map(|entry| with_senses(entry, &html));
+                    (parsed, permit)
+                });
                 let (result, permit) =
                     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), parsing)
                         .await

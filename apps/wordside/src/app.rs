@@ -16,6 +16,7 @@ use crate::{
     selection_input::{fallback_words, selected_word},
     service::Service,
     settings::{self, Settings},
+    size,
     tray::{self, Command, WM_TRAY},
     verify,
 };
@@ -90,6 +91,15 @@ static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
 const NOTCH: f32 = 100.0;
 /// The loading bars brighten and dim once in this long.
 const PULSE: f32 = 1.2;
+/// The card's size in percent (PRD 2.4 “卡片大小”). Everything about the card is laid out in
+/// device-independent pixels; drawing at the window's DPI times this scales all of it.
+static CARD_PERCENT: AtomicU32 = AtomicU32::new(100);
+/// The size badge stays this long after the last change, then fades out over `BADGE_FADE`.
+const BADGE_HOLD: f32 = 0.9;
+const BADGE_FADE: f32 = 0.3;
+/// How close to the right edge, and to the bottom-right corner, a press resizes the card.
+const EDGE: f32 = 7.0;
+const CORNER: f32 = 16.0;
 /// While the audio stream is open: notices when a sound ends, and closes the stream once
 /// none has played for `SPEAKER_IDLE`.
 const SOUND_TIMER: usize = 4;
@@ -190,6 +200,14 @@ struct App {
     /// upwards from there, so it stays beside the word as the entry comes in.
     rise: Option<i32>,
     report_paint: Option<Instant>,
+    /// Resizing by the right edge or the corner, while the button is down.
+    size_drag: Option<SizeDrag>,
+    /// The last press on the edge or corner, to tell a double-click (back to 100%).
+    grip_press: Option<(Grip, Instant)>,
+    /// Wheel notches with Ctrl held, not yet a whole step (touchpads send fractions).
+    zoom_notches: f32,
+    /// The size badge's text and when the size last changed.
+    badge: Option<(IDWriteTextLayout, Instant)>,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -289,6 +307,49 @@ fn window_dpi(hwnd: HWND) -> u32 {
     FORCED
         .get_or_init(|| option("--dpi").and_then(|value| value.parse().ok()))
         .unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
+}
+
+fn card_scale() -> f32 {
+    CARD_PERCENT.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+/// The DPI the card is drawn at: the window's, times the card's size.
+fn card_dpi(hwnd: HWND) -> f32 {
+    window_dpi(hwnd) as f32 * card_scale()
+}
+
+/// Card pixels per layout unit.
+fn card_px(hwnd: HWND) -> f32 {
+    card_dpi(hwnd) / 96.0
+}
+
+/// Where a press on the card resizes it, in layout units: the bottom-right corner, the right
+/// edge, or neither.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    Edge,
+    Corner,
+}
+
+fn grip_at(x: f32, y: f32, height: f32) -> Option<Grip> {
+    let right = |from: f32| (WIDTH - from..=WIDTH + 1.0).contains(&x);
+    if right(CORNER) && y >= height - CORNER {
+        Some(Grip::Corner)
+    } else if right(EDGE) {
+        Some(Grip::Edge)
+    } else {
+        None
+    }
+}
+
+/// A resize in progress: where the pointer went down (screen pixels), the size then, and the
+/// card's size in pixels then.
+#[derive(Clone, Copy)]
+struct SizeDrag {
+    grip: Grip,
+    from: (i32, i32),
+    scale: f32,
+    card: (f32, f32),
 }
 
 /// The taskbar has its own light or dark setting, apart from the apps'.
@@ -496,7 +557,36 @@ impl App {
         if moving && !self.keyboard {
             self.follow_mouse();
         }
-        moving || self.frame.loading
+        let badge = self.badge.as_ref().is_some_and(|(_, since)| {
+            self.size_drag.is_some() || since.elapsed().as_secs_f32() < BADGE_HOLD + BADGE_FADE
+        });
+        if !badge {
+            self.badge = None;
+        }
+        moving || self.frame.loading || badge
+    }
+
+    /// Draws the card at `scale` from now on; `save` also keeps it for the next start (not
+    /// while dragging, only when the drag ends). The edge by the word stays where it is.
+    fn set_scale(&mut self, scale: f32, save: bool) {
+        let scale = size::settle(scale);
+        let percent = (scale * 100.0).round() as u32;
+        let changed = CARD_PERCENT.swap(percent, Ordering::Relaxed) != percent;
+        if changed {
+            if let Some(target) = &self.target {
+                let dpi = card_dpi(self.hwnd);
+                unsafe { target.SetDpi(dpi, dpi) };
+            }
+        }
+        if let Ok(layout) = render::badge_layout(&self.dwrite, &size::percent(scale)) {
+            self.badge = Some((layout, Instant::now()));
+        }
+        self.animate();
+        if save && (self.settings.card_scale - scale).abs() > 1e-4 {
+            let mut next = self.settings.clone();
+            next.card_scale = scale;
+            self.save(next);
+        }
     }
 
     /// The highlight follows the mouse: the sense under it, none once it moves off them.
@@ -559,7 +649,7 @@ impl App {
     }
 
     fn fit(&self) {
-        let scale = window_dpi(self.hwnd) as f32 / 96.0;
+        let scale = card_px(self.hwnd);
         let width = (WIDTH * scale).ceil() as i32;
         let target = self.frame.height();
         let height = self.resize.map_or(target, |resize| resize.at(target));
@@ -594,7 +684,7 @@ impl App {
                 // WM_SIZE can arrive while `fit` holds the app, so match the client area here.
                 return target.Resize(&size);
             }
-            let dpi = window_dpi(self.hwnd) as f32;
+            let dpi = card_dpi(self.hwnd);
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: if flag("--gpu") {
                     D2D1_RENDER_TARGET_TYPE_DEFAULT
@@ -620,7 +710,7 @@ impl App {
             };
             let target = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             self.text_params = if self.glass {
-                glass_text_params(&self.dwrite, dpi)
+                glass_text_params(&self.dwrite, window_dpi(self.hwnd) as f32)
             } else {
                 None
             };
@@ -660,6 +750,19 @@ impl App {
             } else {
                 1.0
             },
+            badge: self.badge.as_ref().map(|(layout, since)| {
+                let held = since.elapsed().as_secs_f32() - BADGE_HOLD;
+                let strength = if self.size_drag.is_some() {
+                    1.0
+                } else {
+                    (1.0 - held.max(0.0) / BADGE_FADE).clamp(0.0, 1.0)
+                };
+                (
+                    layout,
+                    strength,
+                    CARD_PERCENT.load(Ordering::Relaxed) == 100,
+                )
+            }),
         });
         if let Err(error) = drawn {
             if error.code() != D2DERR_RECREATE_TARGET {
@@ -961,6 +1064,9 @@ impl App {
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         if ctrl && key == VK_OEM_COMMA.0 {
             self.open_settings();
+        } else if ctrl && (key == 0x30 || key == VK_NUMPAD0.0) {
+            // Back to 100% (PRD 2.4 “卡片大小”).
+            self.set_scale(size::DEFAULT, true);
         } else if key == VK_ESCAPE.0 {
             // Typing over a word gives the word back; otherwise Esc puts the card away.
             let word = match &self.content {
@@ -1074,7 +1180,7 @@ impl App {
                 None => view.active,
                 Some(mut point) => unsafe {
                     let _ = ScreenToClient(self.hwnd, &mut point);
-                    let scale = window_dpi(self.hwnd) as f32 / 96.0;
+                    let scale = card_px(self.hwnd);
                     match self.frame.hit(
                         point.x as f32 / scale,
                         point.y as f32 / scale,
@@ -1112,6 +1218,10 @@ impl App {
             .into(),
             Some(Pick::Pin),
         ));
+        // Only when it is not at 100%: back to the default size in one go.
+        if CARD_PERCENT.load(Ordering::Relaxed) != 100 {
+            items.push(("恢复默认大小\tCtrl+0".into(), Some(Pick::DefaultSize)));
+        }
         items.push(("设置\tCtrl+,".into(), Some(Pick::Settings)));
         items
     }
@@ -1123,6 +1233,7 @@ impl App {
             }
             Pick::Open(url) => self.act(Action::Open(url)),
             Pick::Settings => self.open_settings(),
+            Pick::DefaultSize => self.set_scale(size::DEFAULT, true),
             Pick::Pin => {
                 self.pinned = !self.pinned;
                 // A pinned card stays whatever the reader does elsewhere.
@@ -1385,7 +1496,7 @@ impl App {
                 if GetMonitorInfoW(monitor, &mut info).as_bool() {
                     let (mut dpi, mut unused) = (96, 96);
                     let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
-                    let scale = dpi as f32 / 96.0;
+                    let scale = dpi as f32 / 96.0 * card_scale();
                     // Room for the card at its tallest, so a long entry fits where it lands.
                     let (width, height) = (
                         (WIDTH * scale).ceil() as i32,
@@ -1560,6 +1671,7 @@ enum Pick {
     Open(String),
     Settings,
     Pin,
+    DefaultSize,
 }
 
 fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
@@ -1624,7 +1736,7 @@ fn with_app(run: impl FnOnce(&mut App)) -> bool {
 }
 
 fn scaled_point(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let scale = window_dpi(hwnd) as f32 / 96.0;
+    let scale = card_px(hwnd);
     let x = (lparam.0 & 0xffff) as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
     (x / scale, y / scale)
@@ -1662,7 +1774,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_DPICHANGED => {
                 let bounds = &*(lparam.0 as *const RECT);
                 with_app(|app| {
-                    let dpi = (wparam.0 & 0xffff) as f32;
+                    let dpi = (wparam.0 & 0xffff) as f32 * card_scale();
                     if let Some(target) = &app.target {
                         target.SetDpi(dpi, dpi);
                     }
@@ -1691,12 +1803,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut point);
-                let scale = window_dpi(hwnd) as f32 / 96.0;
+                let scale = card_px(hwnd);
                 let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 let mut over_action = false;
                 let mut head = 0.0;
                 with_app(|app| {
-                    over_action = app.frame.hit(x, y, app.scene.glide.pos).is_some();
+                    over_action = app.frame.hit(x, y, app.scene.glide.pos).is_some()
+                        || (app.page.is_none() && grip_at(x, y, app.frame.height()).is_some());
                     head = app.frame.head_height();
                 });
                 // Dragged by its head, around the word: it stays where it is put.
@@ -1711,24 +1824,76 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
                 let _ = ScreenToClient(hwnd, &mut point);
-                let scale = window_dpi(hwnd) as f32 / 96.0;
+                let scale = card_px(hwnd);
+                let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 let mut over_action = false;
+                let mut grip = None;
                 with_app(|app| {
-                    over_action = app.frame.clickable(
-                        point.x as f32 / scale,
-                        point.y as f32 / scale,
-                        app.scene.glide.pos,
-                    )
+                    over_action = app.frame.clickable(x, y, app.scene.glide.pos);
+                    grip = app.size_drag.map(|drag| drag.grip).or_else(|| {
+                        app.page
+                            .is_none()
+                            .then(|| grip_at(x, y, app.frame.height()))
+                            .flatten()
+                    });
+                    // A card that grows upwards only resizes sideways.
+                    if app.rise.is_some() {
+                        grip = grip.map(|_| Grip::Edge);
+                    }
                 });
-                if let Ok(cursor) =
-                    LoadCursorW(None, if over_action { IDC_HAND } else { IDC_ARROW })
-                {
+                let cursor = match grip {
+                    Some(Grip::Corner) => IDC_SIZENWSE,
+                    Some(Grip::Edge) => IDC_SIZEWE,
+                    None if over_action => IDC_HAND,
+                    None => IDC_ARROW,
+                };
+                if let Ok(cursor) = LoadCursorW(None, cursor) {
                     SetCursor(Some(cursor));
                 }
                 LRESULT(1)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = scaled_point(hwnd, lparam);
+                // The right edge and the bottom-right corner resize the card; a double-click
+                // there puts it back to 100% (PRD 2.4 “卡片大小”).
+                let mut resizing = false;
+                update_and_fit(|app| {
+                    if app.page.is_some() {
+                        return;
+                    }
+                    let Some(grip) = grip_at(x, y, app.frame.height()) else {
+                        return;
+                    };
+                    resizing = true;
+                    let quick = std::time::Duration::from_millis(GetDoubleClickTime() as u64);
+                    if app
+                        .grip_press
+                        .take()
+                        .is_some_and(|(_, at)| at.elapsed() <= quick)
+                    {
+                        app.set_scale(size::DEFAULT, true);
+                        return;
+                    }
+                    app.grip_press = Some((grip, Instant::now()));
+                    let mut at = POINT::default();
+                    let _ = GetCursorPos(&mut at);
+                    let mut bounds = RECT::default();
+                    let _ = GetWindowRect(app.hwnd, &mut bounds);
+                    app.size_drag = Some(SizeDrag {
+                        grip,
+                        from: (at.x, at.y),
+                        scale: card_scale(),
+                        card: (
+                            (bounds.right - bounds.left) as f32,
+                            (bounds.bottom - bounds.top) as f32,
+                        ),
+                    });
+                    app.set_scale(card_scale(), false);
+                });
+                if resizing {
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 // On a strip that scrolls, a drag scrolls it and only a click picks a tab
                 // or plays a reading.
                 let mut pressed = false;
@@ -1750,6 +1915,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let mut resized = false;
+                update_and_fit(|app| {
+                    if app.size_drag.take().is_some() {
+                        resized = true;
+                        app.set_scale(card_scale(), true);
+                    }
+                });
+                if resized {
+                    let _ = ReleaseCapture();
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 let (x, y) = scaled_point(hwnd, lparam);
                 let mut press = None;
                 with_app(|app| press = app.strip_press.take());
@@ -1767,10 +1944,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with_app(|app| app.strip_press = None);
+                update_and_fit(|app| {
+                    app.strip_press = None;
+                    // Capture taken away mid-drag: keep the size it got to.
+                    if app.size_drag.take().is_some() {
+                        app.set_scale(card_scale(), true);
+                    }
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                let mut sizing = false;
+                update_and_fit(|app| {
+                    let Some(drag) = app.size_drag else {
+                        return;
+                    };
+                    sizing = true;
+                    let mut at = POINT::default();
+                    let _ = GetCursorPos(&mut at);
+                    let moved = ((at.x - drag.from.0) as f32, (at.y - drag.from.1) as f32);
+                    let scale = size::drag(
+                        drag.scale,
+                        moved,
+                        drag.card,
+                        drag.grip == Grip::Corner,
+                        app.rise.is_some(),
+                    );
+                    if (scale - card_scale()).abs() > 1e-4 {
+                        app.set_scale(scale, false);
+                    }
+                });
+                if sizing {
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 let point = scaled_point(hwnd, lparam);
                 let mut dragging = false;
                 with_app(|app| {
@@ -1866,6 +2073,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // scroll it; elsewhere the wheel scrolls the senses.
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let notches = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+                // Ctrl+wheel resizes the card, a 5% step a notch (PRD 2.4 “卡片大小”).
+                const MK_CONTROL: usize = 0x0008;
+                if msg == WM_MOUSEWHEEL && wparam.0 & MK_CONTROL != 0 {
+                    update_and_fit(|app| {
+                        if app.page.is_some() {
+                            return;
+                        }
+                        app.zoom_notches += notches;
+                        let steps = app.zoom_notches.trunc();
+                        if steps != 0.0 {
+                            app.zoom_notches -= steps;
+                            app.set_scale(size::wheel(card_scale(), steps as i32), true);
+                        }
+                    });
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 with_app(|app| {
                     let delta = notches * 48.0;
                     let strip = app
@@ -2236,6 +2460,13 @@ pub fn run() -> Result<()> {
                 _ => ThemeChoice::System,
             }
         };
+        // `--scale 80` shows a development run at another size without saving it.
+        let scale = option("--scale")
+            .and_then(|value| value.parse::<f32>().ok())
+            .map_or(preferences.card_scale, |percent| {
+                size::settle(percent / 100.0)
+            });
+        CARD_PERCENT.store((scale * 100.0).round() as u32, Ordering::Relaxed);
         let content = initial_content();
         // A saved entry reads as if it had just been looked up, word in the box.
         let query = match &content {
@@ -2281,6 +2512,10 @@ pub fn run() -> Result<()> {
             capture_down: false,
             rise: None,
             report_paint: flag("--first-paint").then_some(start),
+            size_drag: None,
+            grip_press: None,
+            zoom_notches: 0.0,
+            badge: None,
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));

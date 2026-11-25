@@ -373,14 +373,50 @@ pub enum Content {
     Failure(FailureView),
 }
 
-/// What “复制这条释义” puts on the clipboard: the translation, then the English meaning,
-/// one per line; whichever is missing is left out.
+/// Where a meaning row sits in the list (PRD 2.4 “短语释义”).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Place {
+    /// A phrase under an ordinary meaning of its group: indented, so it reads as belonging
+    /// to that meaning.
+    pub indent: bool,
+    /// A phrase that is a meaning of its own (its group has no ordinary meaning before it):
+    /// a little apart from the rows above.
+    pub apart: bool,
+}
+
+/// How each of `rows` (the shown part of speech, in order) sits.
+pub fn places(rows: &[&Definition]) -> Vec<Place> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            if row.phrase.is_empty() {
+                return Place::default();
+            }
+            let before = &rows[..index];
+            let indent = before
+                .iter()
+                .any(|other| other.group == row.group && other.phrase.is_empty());
+            let first_of_group = before.last().is_none_or(|other| other.group != row.group);
+            Place {
+                indent,
+                apart: !indent && index > 0 && first_of_group,
+            }
+        })
+        .collect()
+}
+
+/// What “复制这条释义” puts on the clipboard: the phrase, the translation, then the English
+/// meaning, one per line; whichever is missing is left out.
 pub fn sense_text(definition: &Definition) -> String {
-    [definition.translation.trim(), definition.text.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\r\n")
+    [
+        definition.phrase.trim(),
+        definition.translation.trim(),
+        definition.text.trim(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join("\r\n")
 }
 
 /// The appearance choices, in the order the settings page shows them.
@@ -867,6 +903,66 @@ mod tests {
         let mut capture = FailureView::capture("no_selection");
         capture.offer_verify(true);
         assert_eq!(capture.verify, Verify::Off);
+    }
+
+    fn phrased(rows: &[(&str, usize)]) -> Vec<Definition> {
+        rows.iter()
+            .map(|(phrase, group)| Definition {
+                pos: "noun".into(),
+                source: String::new(),
+                text: "meaning".into(),
+                translation: String::new(),
+                examples: Vec::new(),
+                phrase: (*phrase).into(),
+                group: *group,
+            })
+            .collect()
+    }
+
+    // Catches: a phrase not shown under the meaning it belongs to, a phrase that is a meaning
+    // of its own run into the row above, and ordinary rows moved.
+    #[test]
+    fn phrases_sit_under_their_meaning_or_apart_when_they_stand_alone() {
+        // light (noun) and run (verb), shaped as on the pages the maintainer saved.
+        let rows = phrased(&[
+            ("", 0),
+            ("", 0),
+            ("", 1),
+            ("set light to something", 1),
+            ("run for office", 2),
+            ("a run of something", 3),
+            ("the runs", 3),
+        ]);
+        let refs: Vec<&Definition> = rows.iter().collect();
+        let got: Vec<(bool, bool)> = places(&refs).iter().map(|p| (p.indent, p.apart)).collect();
+        assert_eq!(
+            got,
+            [
+                (false, false),
+                (false, false),
+                (false, false),
+                (true, false),
+                (false, true),
+                (false, true),
+                (false, false),
+            ]
+        );
+        // A phrase first in the list is not pushed down.
+        let first = phrased(&[("a run of something", 0)]);
+        assert_eq!(
+            places(&first.iter().collect::<Vec<_>>()),
+            [Place::default()]
+        );
+    }
+
+    #[test]
+    fn a_copied_phrase_starts_with_the_phrase() {
+        let mut rows = phrased(&[("make light of something", 0)]);
+        rows[0].translation = "轻视".into();
+        assert_eq!(
+            sense_text(&rows[0]),
+            "make light of something\r\n轻视\r\nmeaning"
+        );
     }
 
     #[test]

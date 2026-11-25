@@ -121,9 +121,13 @@ async fn native_pool_reuses_connection_without_worker_or_staging() {
     let s = server(move |_| Reply::page(&html)).await;
     let b = backend(&s, 2000);
     for _ in 0..2 {
+        let mut entry = b.query("example", "en-cn").await.unwrap();
+        // The parser's entry as it is, plus each meaning's phrase and group read beside it.
+        let senses = entry.as_object_mut().unwrap().remove("senses").unwrap();
+        assert_eq!(entry, fixtures()["pages"][0]["entry"]);
         assert_eq!(
-            b.query("example", "en-cn").await.unwrap(),
-            fixtures()["pages"][0]["entry"]
+            senses.as_array().unwrap().len(),
+            entry["definition"].as_array().unwrap().len()
         );
     }
     assert_eq!(s.connections.load(Ordering::SeqCst), 1);

@@ -20,6 +20,7 @@ mod render;
 mod selection_input;
 mod service;
 mod settings;
+mod size;
 mod tray;
 mod verify;
 mod webview;

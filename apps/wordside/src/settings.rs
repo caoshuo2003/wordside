@@ -13,7 +13,7 @@ use std::{
 pub(crate) const IDENTIFIER: &str = "local.wordside.dictionary.api-preview";
 pub const DEFAULT_HOTKEY: &str = crate::capture::shortcut::DEFAULT_HOTKEY;
 const THEMES: [&str; 3] = ["system", "light", "dark"];
-const KNOWN: [&str; 3] = ["enabled", "theme", "lookup_hotkey"];
+const KNOWN: [&str; 4] = ["enabled", "theme", "lookup_hotkey", "card_scale"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -23,6 +23,9 @@ pub struct Settings {
     pub theme: String,
     /// Empty means the shortcut is turned off.
     pub lookup_hotkey: String,
+    /// How big the card is drawn, 0.8 to 1.4 (PRD 2.4 “卡片大小”). New in 0.4.0; a file
+    /// without it is 1.0. 0.2.0's `popup_size` is a different setting and stays untouched.
+    pub card_scale: f32,
     /// Everything else in the file, kept as it was.
     other: Map<String, Value>,
 }
@@ -33,6 +36,7 @@ impl Default for Settings {
             enabled: false,
             theme: "system".into(),
             lookup_hotkey: DEFAULT_HOTKEY.into(),
+            card_scale: crate::size::DEFAULT,
             other: Map::new(),
         }
     }
@@ -57,6 +61,12 @@ impl Settings {
             .get("lookup_hotkey")
             .and_then(Value::as_str)
             .map_or(defaults.lookup_hotkey, str::to_owned);
+        let card_scale = fields
+            .get("card_scale")
+            .and_then(Value::as_f64)
+            .map_or(defaults.card_scale, |scale| {
+                crate::size::settle(scale as f32)
+            });
         for key in KNOWN {
             fields.remove(key);
         }
@@ -64,6 +74,7 @@ impl Settings {
             enabled,
             theme,
             lookup_hotkey,
+            card_scale,
             other: fields,
         }
     }
@@ -73,6 +84,9 @@ impl Settings {
         fields.insert("enabled".into(), json!(self.enabled));
         fields.insert("theme".into(), json!(self.theme));
         fields.insert("lookup_hotkey".into(), json!(self.lookup_hotkey));
+        // Saved as whole percents over 100, so the file reads 0.85, not 0.8500000238.
+        let percent = (crate::size::settle(self.card_scale) * 100.0).round() as f64;
+        fields.insert("card_scale".into(), json!(percent / 100.0));
         serde_json::to_vec_pretty(&Value::Object(fields)).unwrap_or_default()
     }
 }
@@ -214,6 +228,39 @@ mod tests {
         assert_eq!(settings.other["palette"], "stone");
         for broken in [&b""[..], b"not json", b"[1,2]", b"null"] {
             assert_eq!(Settings::decode(broken), Settings::default());
+        }
+    }
+
+    // Catches: the card size lost on restart, an odd value resetting other settings, and a
+    // value outside 80–140% being used as it is.
+    #[test]
+    fn the_card_size_survives_a_restart_and_odd_values_fall_back() {
+        let legacy =
+            Settings::decode(br#"{"enabled":true,"popup_size":{"width":520,"height":640}}"#);
+        assert_eq!(legacy.card_scale, 1.0, "files from before 0.4.0");
+        let mut settings = legacy.clone();
+        settings.card_scale = 0.85;
+        let encoded = settings.encode();
+        let text = String::from_utf8(encoded.clone()).unwrap();
+        assert!(text.contains("\"card_scale\": 0.85"), "{text}");
+        let again = Settings::decode(&encoded);
+        assert_eq!(again.card_scale, 0.85);
+        assert_eq!(
+            again.other["popup_size"]["width"], 520,
+            "0.2.0's size untouched"
+        );
+        assert!(again.enabled);
+        for (value, expected) in [
+            (json!("big"), 1.0),
+            (json!(3.0), 1.4),
+            (json!(0.1), 0.8),
+            (json!(1.234), 1.23),
+        ] {
+            let data = json!({"enabled":true,"card_scale":value});
+            let read = Settings::decode(&serde_json::to_vec(&data).unwrap());
+            assert!((read.card_scale - expected).abs() < 1e-4, "{value}");
+            assert!(read.enabled);
+            assert!(!read.other.contains_key("card_scale"));
         }
     }
 

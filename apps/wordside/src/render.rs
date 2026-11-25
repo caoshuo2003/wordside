@@ -1,11 +1,11 @@
 //! Lays the card out with DirectWrite and draws it with Direct2D.
-use crate::card::{Content, Coverage, SettingsChange, SettingsView, Sound, Verify, THEMES};
+use crate::card::{places, Content, Coverage, SettingsChange, SettingsView, Sound, Verify, THEMES};
 use crate::motion::{ease_out, indicator, stack, Edge, Fold};
 use crate::presentation::PronunciationChip;
 use crate::settings::Settings;
 use std::{mem::ManuallyDrop, sync::OnceLock};
 use windows::{
-    core::{w, Result, BOOL, PCWSTR},
+    core::{w, Interface, Result, BOOL, PCWSTR},
     Win32::Graphics::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
@@ -42,7 +42,10 @@ const FADE_BOTTOM: f32 = 26.0;
 const DIMMED: f32 = 0.72;
 /// Tabs fade out over this width at an edge with more of them past it.
 const TAB_FADE: f32 = 28.0;
-const GLASS_OPACITY: f32 = 0.55;
+/// A phrase under the meaning it belongs to is indented this much (PRD 2.4 “短语释义”).
+const PHRASE_INDENT: f32 = 16.0;
+/// A phrase that is a meaning of its own stands this far from the rows above.
+const PHRASE_APART: f32 = 10.0;
 /// Stands for Segoe UI Variable Text where Windows 11 has it, else Segoe UI. Chinese falls
 /// back to Microsoft YaHei UI through the zh-CN locale.
 const TEXT_FONT: PCWSTR = w!("Segoe UI");
@@ -91,6 +94,12 @@ pub struct Theme {
     hover: Rgba,
     /// The scroll glow and the lit edge. Fixed for now; it comes from the scene in M4.
     glow: u32,
+    /// How much of the fill covers what is behind the glass: soft glass, so a dark window
+    /// behind a light card doesn't show through (maintainer, 2026-11-25; PRD 2.4 “玻璃质感”).
+    glass: f32,
+    /// The light along the top edge and the sheen under it, white at this strength.
+    rim: f32,
+    sheen: f32,
 }
 
 pub const DARK: Theme = Theme {
@@ -105,6 +114,9 @@ pub const DARK: Theme = Theme {
     line: Rgba(0xffffff, 0.14),
     hover: Rgba(0xffffff, 0.09),
     glow: 0x96a5c8,
+    glass: 0.74,
+    rim: 0.14,
+    sheen: 0.06,
 };
 pub const LIGHT: Theme = Theme {
     fill: 0xfafbfc,
@@ -118,6 +130,9 @@ pub const LIGHT: Theme = Theme {
     line: Rgba(0x000000, 0.11),
     hover: Rgba(0xffffff, 0.82),
     glow: 0x606e82,
+    glass: 0.72,
+    rim: 0.9,
+    sheen: 0.32,
 };
 
 #[derive(Clone, Copy)]
@@ -204,12 +219,44 @@ struct Piece {
     row: Option<usize>,
     /// One of that row's examples, which show only as far as the row is open.
     example: bool,
+    /// Stretches drawn in the accent colour (the looked-up word inside a phrase).
+    accents: Vec<DWRITE_TEXT_RANGE>,
 }
 
 /// Glass text's rendering for Latin lines and for lines with Chinese in them.
 pub struct TextParams {
     pub latin: IDWriteRenderingParams,
     pub han: IDWriteRenderingParams,
+}
+
+/// Where `word` stands in `phrase` as a whole word, ignoring case, in UTF-16 positions:
+/// “light” in “make light work of something”, not in “lightly”.
+fn word_ranges(phrase: &str, word: &str) -> Vec<DWRITE_TEXT_RANGE> {
+    let word = word.trim();
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let lower = phrase.to_lowercase();
+    let target = word.to_lowercase();
+    // Lowercasing an ASCII-only phrase keeps every position; anything else is left plain.
+    if lower.len() != phrase.len() {
+        return Vec::new();
+    }
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '\'' || c == '-');
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(&target) {
+        let start = from + found;
+        let end = start + target.len();
+        if !letter(lower[..start].chars().last()) && !letter(lower[end..].chars().next()) {
+            ranges.push(DWRITE_TEXT_RANGE {
+                startPosition: phrase[..start].encode_utf16().count() as u32,
+                length: phrase[start..end].encode_utf16().count() as u32,
+            });
+        }
+        from = end;
+    }
+    ranges
 }
 
 /// CJK ideographs, their punctuation and fullwidth forms.
@@ -248,6 +295,8 @@ pub struct Frame {
     rows: Vec<Row>,
     /// The sense rows' sizes, and how far each one's examples are open (0 to 1).
     folds: Vec<Fold>,
+    /// Each sense row's indent and the space above it, inside its fold: phrases.
+    insets: Vec<(f32, f32)>,
     opening: Vec<f32>,
     /// Waiting for Cambridge: the placeholder bars pulse.
     pub loading: bool,
@@ -376,6 +425,10 @@ impl Frame {
             (Zone::Foot, y - foot_top)
         }
     }
+    /// A sense row's indent and the space above it.
+    fn inset(&self, index: usize) -> (f32, f32) {
+        self.insets.get(index).copied().unwrap_or((0.0, 0.0))
+    }
     /// The sense row under the point.
     pub fn sense_at(&self, x: f32, y: f32, scroll: f32) -> Option<usize> {
         let (zone, y) = self.zone_at(y, scroll);
@@ -383,7 +436,10 @@ impl Frame {
             return None;
         }
         let (tops, _) = self.stacked();
-        (0..tops.len()).find(|&index| y >= tops[index] && y < tops[index] + self.row_height(index))
+        (0..tops.len()).find(|&index| {
+            let (left, gap) = self.inset(index);
+            x >= 8.0 + left && y >= tops[index] + gap && y < tops[index] + self.row_height(index)
+        })
     }
     pub fn hit(&self, x: f32, y: f32, scroll: f32) -> Option<Action> {
         let (zone, zy) = self.zone_at(y, scroll);
@@ -488,8 +544,87 @@ impl Builder<'_> {
             han: has_han(text),
             row: self.row,
             example: self.example,
+            accents: Vec::new(),
         });
         Ok(size)
+    }
+
+    /// A phrase row's first line: the phrase, semibold, with `word` in it in the accent colour,
+    /// then the Chinese if there is any, in the regular weight.
+    fn phrase(
+        &mut self,
+        phrase: &str,
+        word: &str,
+        translation: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> Result<(f32, f32)> {
+        let text = if translation.is_empty() {
+            phrase.to_owned()
+        } else {
+            format!("{phrase}  {translation}")
+        };
+        let (layout, size) =
+            self.layout(&text, width, style(15.0, true, Ink::Strong).lines(1.35))?;
+        let utf16 = |s: &str| s.encode_utf16().count() as u32;
+        if !translation.is_empty() {
+            let start = utf16(phrase) + 2;
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: utf16(translation),
+            };
+            unsafe {
+                layout.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, range)?;
+                layout.SetFontSize(14.5, range)?;
+            }
+        }
+        let accents = word_ranges(phrase, word);
+        let size = if translation.is_empty() {
+            size
+        } else {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+            (metrics.widthIncludingTrailingWhitespace, metrics.height)
+        };
+        self.frame.pieces.push(Piece {
+            layout,
+            x,
+            y,
+            ink: Ink::Strong,
+            zone: Zone::Body,
+            han: has_han(&text),
+            row: self.row,
+            example: self.example,
+            accents,
+        });
+        Ok(size)
+    }
+
+    /// Moves what was laid out since `from` by (`dx`, `dy`).
+    fn shift(&mut self, from: (usize, usize, usize), dx: f32, dy: f32) {
+        for piece in &mut self.frame.pieces[from.0..] {
+            piece.x += dx;
+            piece.y += dy;
+        }
+        for shape in &mut self.frame.shapes[from.1..] {
+            shape.rect = moved(shape.rect, dx, dy);
+        }
+        for hit in &mut self.frame.hits[from.2..] {
+            hit.rect = moved(hit.rect, dx, dy);
+        }
+    }
+
+    /// The first line's baseline of a piece laid out earlier, from its top.
+    fn baseline(&self, piece: usize) -> f32 {
+        let mut lines = [DWRITE_LINE_METRICS::default(); 1];
+        let mut count = 0;
+        let _ = unsafe {
+            self.frame.pieces[piece]
+                .layout
+                .GetLineMetrics(Some(&mut lines), &mut count)
+        };
+        lines[0].baseline
     }
 
     fn layout(
@@ -930,6 +1065,10 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
     };
     let word_style = || style(27.0, true, ink);
     let mut y = HEAD_TOP;
+    let word_top = y;
+    // The word's width and its piece, for the readings that follow it on its line.
+    let mut word_end = PAD;
+    let mut word_piece = None;
     if word.is_empty() {
         let (_, h) = b.layout("W", width, word_style())?.1;
         if head.typing.is_some() {
@@ -938,7 +1077,9 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
         y += h;
     } else {
         let at = b.frame.pieces.len();
-        let (_, h) = b.text(Zone::Head, word, PAD, y, width, word_style())?;
+        let (w, h) = b.text(Zone::Head, word, PAD, y, width, word_style())?;
+        word_end = PAD + w;
+        word_piece = Some(at);
         if head.typing.is_some() {
             let layout = &b.frame.pieces[at].layout;
             let (mut cx, mut cy, mut metrics) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
@@ -959,24 +1100,43 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
     }
 
     if let Content::Entry(view) = content {
-        // The readings of this part of speech, on a line of their own; it scrolls sideways
-        // when they don't all fit.
+        // The readings of this part of speech follow the word on its line, on its baseline
+        // (2026-11-25: the head no longer stacks three short lines with nothing to their
+        // right). When they don't fit there they get a line of their own, which scrolls
+        // sideways if they don't all fit that either.
         let chips: Vec<usize> = view.tab_chips().collect();
         if !chips.is_empty() {
-            y += 2.0;
             let from = b.mark();
             let mut spans = Vec::new();
-            let mut x = PAD - 6.0;
+            let mut x = 0.0;
             let mut line_h: f32 = 0.0;
             for index in chips {
-                let (w, h) = b.reading(x, y, &view.chips[index], view.sounds[index], index)?;
+                let (w, h) = b.reading(x, 0.0, &view.chips[index], view.sounds[index], index)?;
                 line_h = line_h.max(h);
                 spans.push((x, x + w));
-                x += w + 10.0;
+                x += w + 6.0;
             }
-            let row = rect(PAD - 8.0, y, width + 16.0, line_h);
-            b.strip(Strip::Readings, from, row, spans, view.reading_scroll);
-            y += line_h;
+            let readings_w = x - 6.0;
+            let inline_x = word_end + 6.0;
+            match word_piece {
+                Some(piece) if inline_x + readings_w <= PAD + width + 6.0 => {
+                    // Baselines: the reading's text sits 2 below its chip's top.
+                    let reading_base = b.baseline(from.0) + 2.0;
+                    let word_base = word_top + b.baseline(piece);
+                    b.shift(from, inline_x, word_base - reading_base);
+                }
+                _ => {
+                    y += 2.0;
+                    b.shift(from, PAD - 6.0, y);
+                    let spans = spans
+                        .iter()
+                        .map(|(l, r)| (l + PAD - 6.0, r + PAD - 6.0))
+                        .collect();
+                    let row = rect(PAD - 8.0, y, width + 16.0, line_h);
+                    b.strip(Strip::Readings, from, row, spans, view.reading_scroll);
+                    y += line_h;
+                }
+            }
         }
         let notes = [
             view.origin(),
@@ -998,7 +1158,7 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
         }
         // Parts of speech, only when there is more than one to choose from.
         if view.groups.len() > 1 {
-            y += 12.0;
+            y += 10.0;
             let from = b.mark();
             let mut spans = Vec::new();
             let mut x = PAD;
@@ -1119,16 +1279,46 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
             body = y + 4.0;
         }
         Content::Entry(view) => {
-            let tx = PAD;
-            let tw = width;
-            for (index, definition) in view.visible().into_iter().enumerate() {
+            let rows = view.visible();
+            let places = places(&rows);
+            for (index, definition) in rows.into_iter().enumerate() {
                 // Laid out from the row's own top; the frame stacks the rows.
                 b.row = Some(index);
                 b.example = false;
-                let mut y = ROW_PAD;
+                let place = places[index];
+                let left = if place.indent { PHRASE_INDENT } else { 0.0 };
+                let gap = if place.apart { PHRASE_APART } else { 0.0 };
+                b.frame.insets.push((left, gap));
+                let tx = PAD + left;
+                let tw = width - left;
+                let mut y = ROW_PAD + gap;
                 let translated = !definition.translation.trim().is_empty();
                 let meaning = definition.text.trim();
-                if translated {
+                let phrase = definition.phrase.trim();
+                if !phrase.is_empty() {
+                    // A fixed phrase leads its row, where the Chinese would be: what the
+                    // meaning below explains (PRD 2.4 “短语释义”).
+                    let (_, h) = b.phrase(
+                        phrase,
+                        &view.entry.word,
+                        definition.translation.trim(),
+                        tx,
+                        y,
+                        tw,
+                    )?;
+                    y += h;
+                    if !meaning.is_empty() {
+                        let (_, h) = b.text(
+                            Zone::Body,
+                            meaning,
+                            tx,
+                            y + 2.0,
+                            tw,
+                            style(13.5, false, Ink::Soft).lines(1.45),
+                        )?;
+                        y += h + 2.0;
+                    }
+                } else if translated {
                     let (_, h) = b.text(
                         Zone::Body,
                         &definition.translation,
@@ -1268,6 +1458,20 @@ pub struct Paint<'a> {
     pub edge: Option<(Edge, f32)>,
     /// The loading bars' brightness, 0 to 1.
     pub pulse: f32,
+    /// While the size changes: its percentage by the bottom-right corner, how strongly it
+    /// shows (0 to 1), and whether it is 100%, which shows in the accent colour.
+    pub badge: Option<(&'a IDWriteTextLayout, f32, bool)>,
+}
+
+/// The size badge's text, laid out once per change.
+pub fn badge_layout(dwrite: &IDWriteFactory, text: &str) -> Result<IDWriteTextLayout> {
+    let b = Builder {
+        dwrite,
+        frame: Frame::default(),
+        row: None,
+        example: false,
+    };
+    Ok(b.layout(text, 200.0, style(12.5, true, Ink::Strong))?.0)
 }
 
 /// Two gradient stops' worth of one colour, for a brush that fades it.
@@ -1344,6 +1548,7 @@ pub fn paint(p: Paint) -> Result<()> {
         glow,
         edge,
         pulse,
+        badge,
     } = p;
     // Text lands on whole pixels, so whatever moves with it does too.
     let mut dpi = (96.0, 96.0);
@@ -1390,8 +1595,18 @@ pub fn paint(p: Paint) -> Result<()> {
             // ClearType needs an opaque background, so glass text is grayscale.
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.Clear(Some(&color(0, 0.0)));
-            let fill = brush(theme.fill, GLASS_OPACITY)?;
+            let fill = brush(theme.fill, theme.glass)?;
             target.FillRectangle(&rect(0.0, 0.0, WIDTH + 2.0, 4000.0), &fill);
+            // A soft sheen from the top and a lit top edge: glass catching the light.
+            let sheen = linear(
+                target,
+                &stops(0xffffff, &[(0.0, theme.sheen), (1.0, 0.0)]),
+                Vector2 { X: 0.0, Y: 0.0 },
+                Vector2 { X: 0.0, Y: 72.0 },
+            )?;
+            target.FillRectangle(&rect(0.0, 0.0, WIDTH + 2.0, 72.0), &sheen);
+            let rim = brush(0xffffff, theme.rim)?;
+            target.FillRectangle(&rect(10.0, 0.0, WIDTH - 20.0, 1.0), &rim);
         } else {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
             target.Clear(Some(&color(theme.fill, 1.0)));
@@ -1407,6 +1622,14 @@ pub fn paint(p: Paint) -> Result<()> {
             let brush = ink_of(piece.ink);
             if alpha < 1.0 {
                 brush.SetOpacity(alpha);
+                accent.SetOpacity(alpha);
+            }
+            if !piece.accents.is_empty() {
+                if let Ok(effect) = accent.cast::<windows::core::IUnknown>() {
+                    for range in &piece.accents {
+                        let _ = piece.layout.SetDrawingEffect(&effect, *range);
+                    }
+                }
             }
             target.DrawTextLayout(
                 Vector2 { X: piece.x, Y: y },
@@ -1416,6 +1639,7 @@ pub fn paint(p: Paint) -> Result<()> {
             );
             if alpha < 1.0 {
                 brush.SetOpacity(1.0);
+                accent.SetOpacity(1.0);
             }
         };
         // Everything in `zone` that isn't in a sense row.
@@ -1519,7 +1743,8 @@ pub fn paint(p: Paint) -> Result<()> {
                 let (tops, _) = frame.stacked();
                 for (index, &top) in tops.iter().enumerate() {
                     let h = frame.row_height(index);
-                    let area = rect(8.0, top + dy, WIDTH - 16.0, h);
+                    let (left, gap) = frame.inset(index);
+                    let area = rect(8.0 + left, top + gap + dy, WIDTH - 16.0 - left, h - gap);
                     if area.bottom < body_top || area.top > foot_top {
                         continue;
                     }
@@ -1656,6 +1881,28 @@ pub fn paint(p: Paint) -> Result<()> {
         if frame.has_foot {
             draw(Zone::Foot, foot_top);
         }
+
+        if let Some((layout, strength, default)) = badge.filter(|(_, s, _)| *s > 0.0) {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let (w, h) = (metrics.width + 16.0, metrics.height + 6.0);
+            let pill = rect(WIDTH - 14.0 - w, frame.height() - 12.0 - h, w, h);
+            let back = brush(theme.fill, 0.92)?;
+            back.SetOpacity(0.92 * strength);
+            target.FillRoundedRectangle(&rounded(pill, h / 2.0), &back);
+            let ink = if default { &accent } else { &ink2 };
+            ink.SetOpacity(strength);
+            target.DrawTextLayout(
+                Vector2 {
+                    X: pill.left + 8.0,
+                    Y: pill.top + 3.0,
+                },
+                layout,
+                ink,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            ink.SetOpacity(1.0);
+        }
         target.EndDraw(None, None)
     }
 }
@@ -1663,6 +1910,32 @@ pub fn paint(p: Paint) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: the word coloured inside a longer word, or the colour landing on the wrong
+    // letters when the phrase has a slash or several uses of the word.
+    #[test]
+    fn the_word_is_found_in_a_phrase_as_a_whole_word() {
+        let at = |phrase: &str, word: &str| {
+            word_ranges(phrase, word)
+                .iter()
+                .map(|r| (r.startPosition, r.length))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at("set light to something", "light"), [(4, 5)]);
+        assert_eq!(at("light eater/drinker/smoker", "light"), [(0, 5)]);
+        assert_eq!(
+            at("make light work of something/doing something", "light"),
+            [(5, 5)]
+        );
+        assert_eq!(at("Run a tight ship", "run"), [(0, 3)]);
+        assert_eq!(at("lightly", "light"), []);
+        assert_eq!(at("run and run", "run"), [(0, 3), (8, 3)]);
+        assert_eq!(
+            at("the runs", "run"),
+            [],
+            "a different word form stays plain"
+        );
+    }
 
     #[test]
     fn the_selected_tab_scrolls_fully_into_view_and_no_further() {
