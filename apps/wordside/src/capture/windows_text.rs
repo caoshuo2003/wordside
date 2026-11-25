@@ -300,6 +300,9 @@ fn same_process(first: Handle, second: Handle) -> bool {
         a != 0 && a == b
     }
 }
+/// How many raw-view elements `from_element` walks up from the selection looking for the
+/// source window before it gives up as a source mismatch.
+const ANCESTOR_LIMIT: usize = 32;
 // Verify the unfiltered ancestor path belongs to this source before reading text.
 // Browser renderers can have a different PID from the foreground root window.
 unsafe fn from_element(
@@ -322,7 +325,7 @@ unsafe fn from_element(
     let mut cursor = first;
     let mut elements = Vec::new();
     let mut belongs = false;
-    for _ in 0..32 {
+    for _ in 0..ANCESTOR_LIMIT {
         trace.ancestor_count += 1;
         match cursor.CurrentIsPassword() {
             Ok(value) if value.as_bool() => return Selection::Protected,
