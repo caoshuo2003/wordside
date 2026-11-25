@@ -7,6 +7,7 @@ mod capture;
 mod card;
 mod cli;
 mod dictionary;
+mod dismiss_guard;
 mod dismissal;
 mod entry;
 mod icon;

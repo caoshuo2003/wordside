@@ -6,7 +6,7 @@ use crate::{
         allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
         SettingsKey, SettingsView, Sound, Verify,
     },
-    dictionary,
+    dictionary, dismiss_guard,
     entry::{read_api_entry, Entry, LookupError},
     menu,
     motion::{Resize, Scene},
@@ -147,6 +147,8 @@ struct App {
     clock: Option<Instant>,
     /// The window's height easing to the layout's after a change while the card shows.
     resize: Option<Resize>,
+    /// Puts the card away when the reader moves on; only while it shows unpinned.
+    guard: Option<dismiss_guard::Guard>,
     /// When the current lookup started, for the loading bars' pulse.
     loading_since: Instant,
     /// Where the mouse is over the card, for the row tint; None once it leaves.
@@ -1123,6 +1125,12 @@ impl App {
             Pick::Settings => self.open_settings(),
             Pick::Pin => {
                 self.pinned = !self.pinned;
+                // A pinned card stays whatever the reader does elsewhere.
+                self.guard = if self.pinned {
+                    None
+                } else {
+                    dismiss_guard::start(self.hwnd, None)
+                };
                 if let Some(bridge) = &self.bridge {
                     bridge.pinned.store(self.pinned, Ordering::SeqCst);
                 }
@@ -1349,6 +1357,10 @@ impl App {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        // Opened from the tray or the shortcut with nothing selected: no source window.
+        self.guard = (!self.pinned)
+            .then(|| dismiss_guard::start(self.hwnd, None))
+            .flatten();
     }
 
     /// Puts the card beside a selection at `point` (screen pixels) and shows it without
@@ -1404,10 +1416,19 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
+        // The word came from the window in front, which keeps the focus.
+        let source = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(source, Some(&mut process)) };
+        let source = (process != 0 && process != std::process::id()).then_some(source);
+        self.guard = (!self.pinned)
+            .then(|| dismiss_guard::start(self.hwnd, source))
+            .flatten();
     }
 
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
     fn put_away(&mut self) {
+        self.guard = None;
         if self.page.is_some() {
             self.close_settings();
         }
@@ -1819,6 +1840,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
+            dismiss_guard::WM_GUARD => {
+                with_app(|app| {
+                    if !app.pinned && IsWindowVisible(app.hwnd).as_bool() {
+                        app.hide();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_FRAME => {
                 FRAME_QUEUED.store(false, Ordering::SeqCst);
                 update_and_fit(|app| {
@@ -2224,6 +2253,7 @@ pub fn run() -> Result<()> {
             scene: Scene::default(),
             clock: None,
             resize: None,
+            guard: None,
             loading_since: Instant::now(),
             mouse: None,
             over_sense: false,

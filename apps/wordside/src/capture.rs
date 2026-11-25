@@ -20,7 +20,7 @@ use std::{
     },
 };
 mod compatibility;
-mod copy_policy;
+pub(crate) mod copy_policy;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
