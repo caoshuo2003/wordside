@@ -19,6 +19,8 @@ mod selection_input;
 mod service;
 mod settings;
 mod tray;
+mod verify;
+mod webview;
 
 fn main() -> windows::core::Result<()> {
     // The selection helper is this exe started by the capture layer; it opens no window.

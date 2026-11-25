@@ -1,5 +1,5 @@
 //! Lays the card out with DirectWrite and draws it with Direct2D.
-use crate::card::{Content, Coverage, SettingsChange, SettingsView, Sound, THEMES};
+use crate::card::{Content, Coverage, SettingsChange, SettingsView, Sound, Verify, THEMES};
 use crate::motion::{ease_out, indicator, stack, Edge, Fold};
 use crate::presentation::PronunciationChip;
 use crate::settings::Settings;
@@ -175,6 +175,8 @@ pub enum Action {
     Sense(usize),
     Suggestion(String),
     Retry,
+    /// "去 Cambridge 验证".
+    Verify,
     Open(String),
     Sound(usize),
     Licenses,
@@ -1050,6 +1052,21 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
                 y += h;
             }
             body = y + 12.0;
+        }
+        // Blocked by Cloudflare, with WebView2 there: the word above and one button, nothing
+        // to read (the prototype's state; E15 in the redesign research).
+        Content::Failure(failure) if failure.verify != Verify::Off => {
+            // Pressed again while the window is open, it brings the window forward.
+            let y = 6.0;
+            b.button(
+                Zone::Body,
+                PAD,
+                y,
+                "去 Cambridge 验证",
+                true,
+                Action::Verify,
+            )?;
+            body = y + 44.0;
         }
         Content::Failure(failure) => {
             let mut y = 4.0;

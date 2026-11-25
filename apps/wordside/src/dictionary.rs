@@ -79,6 +79,17 @@ impl std::fmt::Display for QueryError {
     }
 }
 
+use crate::verify::{Failure, Kind, Reply};
+
+/// A page from the verified browser, judged by the same rules as a direct request.
+fn browser_page(reply: Result<Reply, Failure>) -> Result<String, QueryError> {
+    match reply {
+        Ok(reply) if !reply.failed => http::page_reply(reply.status, &reply.url, reply.text),
+        Ok(_) | Err(Failure::Gone) => Err(QueryError::unavailable()),
+        Err(Failure::Timeout) => Err(QueryError::timeout()),
+    }
+}
+
 pub struct Backend {
     client: Mutex<Option<reqwest::Client>>,
     closed: AtomicBool,
@@ -137,7 +148,20 @@ impl Backend {
         deadline: Instant,
     ) -> Result<String, QueryError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        http::read_html(client, self.transport_url(url), deadline).await
+        // After the person passed Cambridge's check in WordSide's browser, pages come
+        // through that browser (verify.rs); until then, and in the command-line tools,
+        // `verify::get` says no and the request goes out directly as before.
+        if let Some(reply) = crate::verify::get(url.as_str(), Kind::Text, deadline, false).await {
+            return browser_page(reply);
+        }
+        let direct = http::read_html(client, self.transport_url(url.clone()), deadline).await;
+        if matches!(&direct, Err(error) if error.code.as_deref() == Some("CAMBRIDGE_BLOCKED")) {
+            if let Some(reply) = crate::verify::get(url.as_str(), Kind::Text, deadline, true).await
+            {
+                return browser_page(reply);
+            }
+        }
+        direct
     }
     async fn execute(
         &self,

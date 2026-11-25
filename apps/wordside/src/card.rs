@@ -296,12 +296,24 @@ fn chips_by_tab(
     (chips, ranges)
 }
 
+/// The "去 Cambridge 验证" button of a blocked lookup (0.4.0 M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verify {
+    /// Not offered: another failure, or no WebView2 runtime (the 0.3.x buttons stay).
+    Off,
+    Offer,
+    /// Pressed; the verification window is open.
+    Waiting,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailureView {
     pub notice: Notice,
     pub suggestions: Vec<String>,
     pub word: String,
     pub source_url: Option<String>,
+    blocked: bool,
+    pub verify: Verify,
 }
 
 impl FailureView {
@@ -313,6 +325,15 @@ impl FailureView {
             suggestions: error.suggestions.clone(),
             word: word.to_owned(),
             source_url,
+            blocked: error.code == "CAMBRIDGE_BLOCKED",
+            verify: Verify::Off,
+        }
+    }
+
+    /// Offers verification for a blocked lookup when WebView2 is `available`.
+    pub fn offer_verify(&mut self, available: bool) {
+        if self.blocked && available && !self.word.is_empty() {
+            self.verify = Verify::Offer;
         }
     }
 
@@ -323,6 +344,8 @@ impl FailureView {
             suggestions: Vec::new(),
             word: String::new(),
             source_url: None,
+            blocked: false,
+            verify: Verify::Off,
         }
     }
 
@@ -332,6 +355,8 @@ impl FailureView {
             suggestions: Vec::new(),
             word: String::new(),
             source_url: None,
+            blocked: false,
+            verify: Verify::Off,
         }
     }
 
@@ -816,6 +841,32 @@ mod tests {
         let failure = FailureView::from_error(&missing, "termnal");
         assert!(!failure.can_retry() && failure.source_url.is_none());
         assert_eq!(failure.suggestions, ["terminal"]);
+    }
+
+    /// Blocked by Cloudflare: one button to verify, when WebView2 can run it; without the
+    /// runtime the 0.3.x way (open in the browser, retry). Other failures never offer it.
+    #[test]
+    fn only_a_blocked_lookup_offers_verification() {
+        let mut blocked = FailureView::from_error(&LookupError::other("CAMBRIDGE_BLOCKED"), "term");
+        assert_eq!(blocked.verify, Verify::Off);
+        blocked.offer_verify(true);
+        assert_eq!(blocked.verify, Verify::Offer);
+        let mut old = FailureView::from_error(&LookupError::other("CAMBRIDGE_BLOCKED"), "term");
+        old.offer_verify(false);
+        assert_eq!(old.verify, Verify::Off);
+        assert!(old.can_retry() && old.source_url.is_some());
+        for code in [
+            "CAMBRIDGE_UNAVAILABLE",
+            "CAMBRIDGE_TIMEOUT",
+            "INVALID_CAMBRIDGE_PAGE",
+        ] {
+            let mut other = FailureView::from_error(&LookupError::other(code), "term");
+            other.offer_verify(true);
+            assert_eq!(other.verify, Verify::Off, "{code}");
+        }
+        let mut capture = FailureView::capture("no_selection");
+        capture.offer_verify(true);
+        assert_eq!(capture.verify, Verify::Off);
     }
 
     #[test]

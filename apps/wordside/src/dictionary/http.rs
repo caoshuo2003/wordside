@@ -30,6 +30,20 @@ fn status_error(status: u16) -> Option<QueryError> {
         _ => Some(QueryError::unavailable()),
     }
 }
+/// A page fetched inside the verified WebView2: `url` is where the fetch ended up after
+/// redirects, `text` is `None` when the page was too long to send. Same rules as `read_html`.
+pub fn page_reply(status: u16, url: &str, text: Option<String>) -> Result<String, QueryError> {
+    if !reqwest::Url::parse(url).is_ok_and(|url| cambridge(&url)) {
+        return Err(QueryError::unavailable());
+    }
+    if let Some(error) = status_error(status) {
+        return Err(error);
+    }
+    match text {
+        Some(text) if text.len() <= HTML_LIMIT => Ok(text),
+        _ => Err(QueryError::invalid_page()),
+    }
+}
 fn transport_error(error: reqwest::Error) -> QueryError {
     if error.is_timeout() {
         QueryError::timeout()

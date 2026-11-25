@@ -11,13 +11,15 @@ flowchart LR
     A --> S[service.rs 缓存与门控]
     S --> D[dictionary/ 读取单词 API]
     D --> G[Cambridge 网页]
+    D -. 被拦且验证过 .-> V[verify.rs / webview.rs<br>WebView2]
+    V --> G
     S --> E[entry.rs 词条校验]
     E --> C[card.rs 卡片状态]
     C --> R[render.rs 排版与绘制]
     M[motion.rs 滚动与动画] --> R
 ```
 
-一个进程、一个窗口，没有 WebView。启动只在托盘待命；隐藏卡片时释放绘制资源并裁剪工作集；tokio 运行时在第一次查词时才创建。
+平时一个进程、一个窗口，没有 WebView。只有被 Cloudflare 拦下、用户点了“去 Cambridge 验证”（或之前验证过）时才启动 WebView2，闲置 3 分钟关掉。启动只在托盘待命；隐藏卡片时释放绘制资源并裁剪工作集；tokio 运行时在第一次查词时才创建。
 
 | 文件 | 责任 |
 |---|---|
@@ -31,7 +33,9 @@ flowchart LR
 | `audio.rs` | 只从 Cambridge 下载发音到内存，用 Media Foundation 解码、XAudio2 播放，不写磁盘；连续播放共用一条输出流，免得开头被吞 |
 | `service.rs`、`lookup.rs`、`cache.rs` | 查询编排：按词门控、内存缓存、英汉缺词回退英英、取消 |
 | `entry.rs`、`presentation.rs` | 词条校验、提示文案（移植自 0.2.0 的 `shared/dictionary.ts`、`presentation.ts`） |
-| `dictionary/` | 读取单词 API，从 0.2.0 原样搬来 |
+| `dictionary/` | 读取单词 API，解析从 0.2.0 原样搬来。`http.rs` 取网页：先直接请求；验证过就经 WebView2 取，回来的网页按同一套规则判断（`page_reply`） |
+| `verify.rs` | Cambridge 验证的规则（纯状态机，测试覆盖）、页面里 `fetch` 的脚本和回复、查询线程和浏览器线程之间的队列。规则：网站脚本只在用户打开、显示着的窗口里运行；后台启动的一律关脚本；单词只出现在 `no-store` 的同源 `fetch` 里，不导航到词条页；收到 403/429 就关掉并忘掉这次验证 |
+| `webview.rs` | WebView2 自己的线程、窗口和消息循环：验证窗口打开首页，每秒读一次页面是否已通过；通过后关掉，换一个关脚本、省内存参数的 WebView2 停在 `robots.txt`，经它取网页和发音；数据目录在 `%LOCALAPPDATA%\local.wordside.dictionary.api-preview\WebView2` |
 | `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来 |
 | `shortcut.rs`、`selection_input.rs` | 快捷键文本解析；输入清理（见下文） |
 | `build.rs` | 把第三方许可清单和图标编进 exe |

@@ -4,7 +4,7 @@ use crate::{
     capture::{self, shortcut, Bridge, Card},
     card::{
         allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
-        SettingsKey, SettingsView, Sound,
+        SettingsKey, SettingsView, Sound, Verify,
     },
     dictionary,
     entry::{read_api_entry, Entry, LookupError},
@@ -16,6 +16,7 @@ use crate::{
     service::Service,
     settings::{self, Settings},
     tray::{self, Command, WM_TRAY},
+    verify,
 };
 use serde_json::json;
 use std::{
@@ -737,10 +738,33 @@ impl App {
         }
         self.content = match result {
             Ok(entry) => Content::Entry(Box::new(EntryView::new(entry))),
-            Err(error) => Content::Failure(FailureView::from_error(&error, &word)),
+            Err(error) => Content::Failure(failure_view(&error, &word)),
         };
         self.restart();
         self.rebuild();
+    }
+
+    /// The person got through Cambridge's check: the word they were stopped on comes back,
+    /// looked up again, where the card was. Nothing if they have moved on to another word.
+    fn verified(&mut self) {
+        let Content::Failure(failure) = &self.content else {
+            return;
+        };
+        if failure.verify == Verify::Off || failure.word != self.last_word {
+            return;
+        }
+        self.query = self.last_word.clone();
+        self.show();
+        self.submit(true);
+    }
+
+    /// Verification ended without a pass: the button is offered again as it was.
+    fn verify_ended(&mut self) {
+        if let Content::Failure(failure) = &mut self.content {
+            if failure.verify == Verify::Waiting {
+                failure.verify = Verify::Offer;
+            }
+        }
     }
 
     /// Stops loading or playing. The views keep any failure so it stays visible.
@@ -897,6 +921,12 @@ impl App {
             Action::Retry => {
                 self.query = self.last_word.clone();
                 self.submit(true);
+            }
+            Action::Verify => {
+                if let Content::Failure(failure) = &mut self.content {
+                    failure.verify = Verify::Waiting;
+                }
+                verify::dispatch(verify::Event::Verify);
             }
             Action::Open(url) => {
                 if allowed_link(&url) {
@@ -1989,6 +2019,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.receive());
                 LRESULT(0)
             }
+            verify::WM_VERIFY => {
+                if wparam.0 == 1 {
+                    update_and_fit(|app| app.verified());
+                } else {
+                    update_and_fit(|app| app.verify_ended());
+                }
+                LRESULT(0)
+            }
             WM_CLIP => {
                 update_and_fit(|app| app.receive_clip());
                 LRESULT(0)
@@ -2026,8 +2064,16 @@ fn content_from(payload: &serde_json::Value) -> Content {
     let word = payload["entry"]["word"].as_str().unwrap_or("").to_owned();
     match read_api_entry(payload, &word, "en-cn") {
         Ok(entry) => Content::Entry(Box::new(EntryView::new(entry))),
-        Err(error) => Content::Failure(FailureView::from_error(&error, &word)),
+        Err(error) => Content::Failure(failure_view(&error, &word)),
     }
+}
+
+/// A failed lookup's view; a blocked one offers verification when WebView2 can run it.
+fn failure_view(error: &crate::entry::LookupError, word: &str) -> FailureView {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    let mut failure = FailureView::from_error(error, word);
+    failure.offer_verify(*AVAILABLE.get_or_init(verify::available));
+    failure
 }
 
 enum Instance {
@@ -2113,6 +2159,8 @@ pub fn run() -> Result<()> {
         )?;
         // The box only takes English, and an active IME would swallow Enter as VK_PROCESSKEY.
         let _ = ImmAssociateContext(hwnd, HIMC::default());
+        // From here a blocked lookup may start the verification browser (verify.rs).
+        verify::init(hwnd.0 as isize);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,

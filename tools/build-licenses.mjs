@@ -29,6 +29,10 @@ const sections=[`WordSide ${version}\nWindows x64 native distribution; no Node r
 const missing=[];
 const fallback={
  'selectors@0.38.0':['selectors-MPL-2.0.txt'],
+ // The webview2-rs crates ship no licence file; the text is the repository's LICENSE.
+ 'webview2-com@0.39.1':['webview2-rs-MIT.txt'],
+ 'webview2-com-macros@0.8.1':['webview2-rs-MIT.txt'],
+ 'webview2-com-sys@0.39.1':['webview2-rs-MIT.txt'],
 };
 const notices=[];
 for(const pkg of [...selected].map(id=>packages.get(id)).filter(pkg=>pkg.source).sort((a,b)=>a.name.localeCompare(b.name)||a.version.localeCompare(b.version))){

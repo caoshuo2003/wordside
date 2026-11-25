@@ -399,3 +399,49 @@ async fn an_explicit_proxy_receives_the_cambridge_connect_request() {
         ["dictionary.cambridge.org:443"]
     );
 }
+
+/// Pages that came through the verified WebView2 (M2) must mean what the same reply means
+/// on the direct path. Catches: a 403 from an expired pass read as "missing" or as a page; a
+/// redirect off Cambridge accepted; an oversize page passed on to the parser.
+#[test]
+fn browser_pages_map_like_direct_requests() {
+    let page = "https://dictionary.cambridge.org/dictionary/english/record";
+    assert_eq!(
+        http::page_reply(200, page, Some("<html>x</html>".into())).unwrap(),
+        "<html>x</html>"
+    );
+    for (status, code) in [
+        (404, "WORD_NOT_FOUND"),
+        (403, "CAMBRIDGE_BLOCKED"),
+        (429, "CAMBRIDGE_BLOCKED"),
+        (503, "CAMBRIDGE_UNAVAILABLE"),
+        (301, "CAMBRIDGE_UNAVAILABLE"),
+        (0, "CAMBRIDGE_UNAVAILABLE"),
+    ] {
+        let error = http::page_reply(status, page, Some(String::new())).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(code), "status {status}");
+    }
+    // Where the fetch ended up after redirects: only Cambridge over HTTPS on 443.
+    for url in [
+        "https://example.com/dictionary/english/record",
+        "http://dictionary.cambridge.org/dictionary/english/record",
+        "https://dictionary.cambridge.org.example.com/x",
+        "https://user@dictionary.cambridge.org/x",
+        "https://dictionary.cambridge.org:8443/x",
+        "not a url",
+    ] {
+        let error = http::page_reply(200, url, Some("<html></html>".into())).unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some("CAMBRIDGE_UNAVAILABLE"),
+            "{url}"
+        );
+    }
+    // The page left the text out because it was too long, or it is over the limit.
+    for text in [None, Some("a".repeat(HTML_LIMIT_FOR_TESTS + 1))] {
+        let error = http::page_reply(200, page, text).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("INVALID_CAMBRIDGE_PAGE"));
+    }
+    assert!(http::page_reply(200, page, Some("a".repeat(HTML_LIMIT_FOR_TESTS))).is_ok());
+}
+const HTML_LIMIT_FOR_TESTS: usize = 4 * 1024 * 1024;
