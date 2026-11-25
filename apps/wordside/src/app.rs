@@ -9,7 +9,7 @@ use crate::{
     dictionary,
     entry::{read_api_entry, Entry, LookupError},
     menu,
-    motion::Scene,
+    motion::{Resize, Scene},
     presentation::shortcut_notice,
     render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
@@ -143,6 +143,8 @@ struct App {
     scene: Scene,
     /// When the animation last advanced; None while nothing moves.
     clock: Option<Instant>,
+    /// The window's height easing to the layout's after a change while the card shows.
+    resize: Option<Resize>,
     /// When the current lookup started, for the loading bars' pulse.
     loading_since: Instant,
     /// Where the mouse is over the card, for the row tint; None once it leaves.
@@ -387,6 +389,8 @@ impl App {
 
     /// Rebuilds the layout. The window follows on the next `fit`, outside this borrow.
     fn rebuild(&mut self) {
+        let before = self.frame.height();
+        let shown = self.resize.map_or(before, |resize| resize.at(before));
         let frame = match &self.page {
             Some(page) => render::build_settings(&self.dwrite, page, &self.settings),
             None => render::build(
@@ -406,6 +410,14 @@ impl App {
         }
         self.frame.set_opening(self.scene.opening());
         self.scene.glide.clamp(self.frame.max_scroll());
+        // Another part of speech, the result arriving, another word: the card eases to its
+        // new height instead of jumping. A card that isn't showing yet opens at its size.
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.resize = None;
+        } else if (self.frame.height() - before).abs() > 0.5 {
+            self.resize = Some(Resize::from(shown));
+            self.animate();
+        }
     }
 
     /// New content, another part of speech or another page: the list starts at the top,
@@ -467,7 +479,14 @@ impl App {
         if let (Content::Entry(view), None) = (&self.content, &self.page) {
             self.scene.aim(view.active, &view.open);
         }
-        let moving = self.scene.step(dt);
+        let mut moving = self.scene.step(dt);
+        if let Some(resize) = &mut self.resize {
+            if resize.step(dt) {
+                moving = true;
+            } else {
+                self.resize = None;
+            }
+        }
         self.frame.set_opening(self.scene.opening());
         self.scene.glide.clamp(self.frame.max_scroll());
         if moving && !self.keyboard {
@@ -538,7 +557,9 @@ impl App {
     fn fit(&self) {
         let scale = window_dpi(self.hwnd) as f32 / 96.0;
         let width = (WIDTH * scale).ceil() as i32;
-        let height = (self.frame.height() * scale).ceil() as i32;
+        let target = self.frame.height();
+        let height = self.resize.map_or(target, |resize| resize.at(target));
+        let height = (height * scale).ceil() as i32;
         unsafe {
             let mut bounds = RECT::default();
             let _ = GetWindowRect(self.hwnd, &mut bounds);
@@ -2149,6 +2170,7 @@ pub fn run() -> Result<()> {
             typing: None,
             scene: Scene::default(),
             clock: None,
+            resize: None,
             loading_since: Instant::now(),
             mouse: None,
             over_sense: false,

@@ -127,6 +127,38 @@ pub fn stack(rows: &[Fold], opening: &[f32], start: f32) -> (Vec<f32>, f32) {
     (tops, y)
 }
 
+/// The card's height eases to a new size in this many seconds instead of jumping.
+pub const RESIZE_TIME: f32 = 0.26;
+
+/// The card's height on its way from where it was to where the layout now puts it. The
+/// layout's height can keep changing on the way (examples opening); the card follows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resize {
+    from: f32,
+    /// How far along, 0 to 1 before easing.
+    done: f32,
+}
+
+impl Resize {
+    pub const fn from(height: f32) -> Self {
+        Self {
+            from: height,
+            done: 0.0,
+        }
+    }
+
+    /// The height to show now, for a layout that is `target` tall.
+    pub fn at(&self, target: f32) -> f32 {
+        self.from + (target - self.from) * ease_out(self.done)
+    }
+
+    /// Advances by `dt` seconds. False once it has arrived.
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.done = (self.done + dt / RESIZE_TIME).min(1.0);
+        self.done < 1.0
+    }
+}
+
 /// Examples open or close in this many seconds.
 const OPEN_TIME: f32 = 0.3;
 /// A row's highlight comes and goes in this long.
@@ -521,5 +553,36 @@ mod tests {
         scene.step(0.5);
         assert_eq!(scene.edge.unwrap().1.value, 1.0);
         assert!(matches!(scene.edge, Some((Edge::Bottom, _, _))));
+    }
+    // Catches a resize that jumps, eases linearly, loses a moving target or never ends.
+    #[test]
+    fn the_card_eases_from_its_old_height_to_the_new() {
+        let mut resize = Resize::from(100.0);
+        assert_eq!(
+            resize.at(200.0),
+            100.0,
+            "nothing moves before the first frame"
+        );
+        assert!(resize.step(RESIZE_TIME / 2.0));
+        // Halfway in time is 1 - 0.5³ = 87.5% of the way: 100 + 100 × 0.875.
+        assert!(close(resize.at(200.0), 187.5), "{}", resize.at(200.0));
+        assert!(!resize.step(RESIZE_TIME / 2.0), "done once the time is up");
+        assert_eq!(resize.at(200.0), 200.0);
+    }
+
+    #[test]
+    fn a_height_that_changes_on_the_way_is_followed() {
+        let mut resize = Resize::from(100.0);
+        resize.step(RESIZE_TIME / 2.0);
+        // The examples went on opening meanwhile: 100 + (300 − 100) × 0.875.
+        assert!(close(resize.at(300.0), 275.0), "{}", resize.at(300.0));
+    }
+
+    #[test]
+    fn shrinking_eases_the_same_way() {
+        let mut resize = Resize::from(300.0);
+        resize.step(RESIZE_TIME / 4.0);
+        // A quarter of the time: 1 − 0.75³ = 0.578125; 300 − 180 × 0.578125.
+        assert!(close(resize.at(120.0), 195.9375), "{}", resize.at(120.0));
     }
 }
