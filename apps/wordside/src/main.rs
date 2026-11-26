@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod backdrop;
 mod cache;
 mod capture;
 mod card;

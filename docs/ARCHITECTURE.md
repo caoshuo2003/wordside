@@ -38,6 +38,7 @@ flowchart LR
 | `webview.rs` | WebView2 自己的线程、窗口和消息循环：验证窗口打开首页，每秒读一次页面是否已通过；通过后关掉，换一个关脚本、省内存参数的 WebView2 停在 `robots.txt`，经它取网页和发音；数据目录在 `%LOCALAPPDATA%\local.wordside.dictionary.api-preview\WebView2` |
 | `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来；0.4.0 起读到词后再问它在屏幕上的位置（`Located`），连同来源程序名交给卡片 |
 | `placement.rs` | 卡片放哪：输入框下、那一行下 10 px，放不下放上方；没有位置按点放。纯函数，测试覆盖 |
+| `backdrop.rs` | 卡片背后是什么：把弹出前读到的那块屏幕按块求平均色，决定卡片深浅、哪里加厚底色、透出什么彩光、滚动柔光用什么颜色。纯函数，测试覆盖；读屏幕本身（`grab`）在 `app.rs` |
 | `dismiss_guard.rs` | 卡片显示时才装的钩子：卡片外滚一下（吞掉）、在原窗口打字、移动原窗口都让卡片收起；收起就卸下 |
 | `shortcut.rs`、`selection_input.rs` | 快捷键文本解析；输入清理（见下文） |
 | `build.rs` | 把第三方许可清单和图标编进 exe |

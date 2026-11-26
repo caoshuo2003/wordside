@@ -1,6 +1,7 @@
 //! The window, the message loop and everything that reacts to input.
 use crate::{
     audio::{self, Speaker},
+    backdrop::{self, Backdrop, Rgb},
     capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
     card::{
         allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
@@ -9,7 +10,7 @@ use crate::{
     dictionary, dismiss_guard,
     entry::{read_api_entry, Entry, LookupError},
     menu,
-    motion::{Resize, Scene},
+    motion::{Fade, Resize, Scene, RESIZE_TIME},
     placement,
     presentation::shortcut_notice,
     render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
@@ -214,6 +215,19 @@ struct App {
     /// How tall a card above the word stays at least (DIP), so that under its pinned top there
     /// is room for its longest part of speech with its examples open (see `reserve`).
     reserve: Option<f32>,
+    /// What was behind the card when it last opened (`grab`), averaged in cells; None until
+    /// then, when the screen couldn't be read, and once the card is put away.
+    backdrop: Option<Backdrop>,
+    /// The cells under the card as it opened, which choose its tone and its glow's colour.
+    beneath: Vec<Rgb>,
+    /// The tone `beneath` calls for; None when it can't tell, so the system's.
+    backdrop_dark: Option<bool>,
+    /// `backdrop`'s cells as the glass lays them over itself (`backdrop::layer`).
+    behind: Vec<u8>,
+    /// The scroll glow's colour, from the scene; None for the theme's own.
+    glow_colour: Option<u32>,
+    /// How strongly `behind` shows: it fades out once the card is dragged off it.
+    behind_fade: Fade,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -249,6 +263,73 @@ fn flag(name: &str) -> bool {
 
 /// The lowest a card's bottom edge goes on the window's screen: the work area's bottom, less
 /// the margin the card keeps from its edges.
+/// The card at its largest (140%) and tallest, in screen pixels at `dpi` / 96.
+fn largest(dpi: f32) -> (i32, i32) {
+    (
+        (WIDTH * dpi * size::MAX).ceil() as i32,
+        (render::MAX_CARD * dpi * size::MAX).ceil() as i32,
+    )
+}
+
+/// Reads the screen in `region` (left, top, right, bottom) and averages it in cells of
+/// `cell` pixels, before the card shows there. Only the averages are kept, in memory; the
+/// pixels are let go here. None when the screen can't be read (a secure desktop).
+unsafe fn grab(region: (i32, i32, i32, i32), cell: i32) -> Option<Backdrop> {
+    let (left, top, right, bottom) = region;
+    let (width, height) = (right - left, bottom - top);
+    if width <= 0 || height <= 0 || cell <= 0 {
+        return None;
+    }
+    let screen = GetDC(None);
+    if screen.is_invalid() {
+        return None;
+    }
+    let memory = CreateCompatibleDC(Some(screen));
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative: rows from the top.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let averaged = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        .ok()
+        .and_then(|bitmap| {
+            let old = SelectObject(memory, bitmap.into());
+            let copied = BitBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                left,
+                top,
+                SRCCOPY,
+            );
+            let averaged = (copied.is_ok() && !bits.is_null()).then(|| {
+                let pixels = std::slice::from_raw_parts(
+                    bits as *const u32,
+                    width as usize * height as usize,
+                );
+                Backdrop::average(pixels, width as usize, height as usize, left, top, cell)
+            });
+            SelectObject(memory, old);
+            let _ = DeleteObject(bitmap.into());
+            averaged
+        });
+    let _ = DeleteDC(memory);
+    ReleaseDC(None, screen);
+    averaged
+}
+
 fn work_bottom(hwnd: HWND) -> Option<i32> {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -456,12 +537,28 @@ impl App {
         }
     }
 
+    /// Dark over a dark background, light over a light one, the system's when the
+    /// background can't tell (PRD 2.4 “外观”); `--dark` and `--light` force one.
     fn refresh_theme(&mut self) {
         self.dark = match self.choice {
             ThemeChoice::Dark => true,
             ThemeChoice::Light => false,
-            ThemeChoice::System => personalize(w!("AppsUseLightTheme")) == Some(0),
+            ThemeChoice::System => self
+                .backdrop_dark
+                .unwrap_or_else(|| personalize(w!("AppsUseLightTheme")) == Some(0)),
         };
+        self.glow_colour = backdrop::scene_glow(&self.beneath, self.dark);
+        let fill = self.theme().fill();
+        self.behind = self.backdrop.as_ref().map_or_else(Vec::new, |backdrop| {
+            backdrop
+                .cells
+                .iter()
+                .flat_map(|&rgb| {
+                    let [r, g, b, a] = backdrop::layer(rgb, self.dark, fill);
+                    [b, g, r, a].map(|value| (value * 255.0).round() as u8)
+                })
+                .collect()
+        });
         let dark = BOOL::from(self.dark);
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -568,6 +665,9 @@ impl App {
             self.scene.aim(view.active, &view.open);
         }
         let mut moving = self.scene.step(dt);
+        if self.behind_fade.step(dt, RESIZE_TIME) {
+            moving = true;
+        }
         if let Some(resize) = &mut self.resize {
             if resize.step(dt) {
                 moving = true;
@@ -820,6 +920,30 @@ impl App {
         Ok(())
     }
 
+    /// `behind` placed on the card: the cells stay where they were on the screen while the
+    /// card's top edge moves (growing, resizing).
+    fn behind_params(&self) -> Option<render::Behind<'_>> {
+        let backdrop = self.backdrop.as_ref()?;
+        if !self.glass || self.behind.is_empty() {
+            return None;
+        }
+        let mut origin = POINT::default();
+        if !unsafe { ClientToScreen(self.hwnd, &mut origin) }.as_bool() {
+            return None;
+        }
+        let px = card_px(self.hwnd);
+        Some(render::Behind {
+            cells: &self.behind,
+            cols: backdrop.cols,
+            at: (
+                (backdrop.left - origin.x) as f32 / px,
+                (backdrop.top - origin.y) as f32 / px,
+            ),
+            cell: backdrop.cell as f32 / px,
+            strength: self.behind_fade.value,
+        })
+    }
+
     fn paint(&mut self) -> Result<()> {
         self.ensure_target()?;
         let target = self.target.clone().unwrap();
@@ -864,6 +988,8 @@ impl App {
                     CARD_PERCENT.load(Ordering::Relaxed) == 100,
                 )
             }),
+            behind: self.behind_params(),
+            glow_colour: self.glow_colour,
         });
         if let Err(error) = drawn {
             if error.code() != D2DERR_RECREATE_TARGET {
@@ -1417,19 +1543,6 @@ impl App {
         }
     }
 
-    fn set_theme(&mut self, theme: &str) {
-        let mut next = self.settings.clone();
-        next.theme = theme.to_owned();
-        if self.save(next) {
-            self.choice = match theme {
-                "light" => ThemeChoice::Light,
-                "dark" => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
-            };
-            self.refresh_theme();
-        }
-    }
-
     fn open_settings(&mut self) {
         let notice = self
             .bridge
@@ -1459,7 +1572,6 @@ impl App {
             SettingsChange::Nothing => {}
             SettingsChange::Close => self.close_settings(),
             SettingsChange::ToggleAuto => self.toggle_auto(),
-            SettingsChange::Theme(theme) => self.set_theme(theme),
             SettingsChange::StopRecording => self.stop_recording(),
             SettingsChange::Record => {
                 if let Some(page) = &mut self.page {
@@ -1551,13 +1663,42 @@ impl App {
             VK_ESCAPE => SettingsKey::Escape,
             _ => return,
         };
-        let theme = self.settings.theme.clone();
         let Some(page) = &mut self.page else {
             return;
         };
-        let change = page.key(key, &theme);
+        let change = page.key(key);
         self.change(change);
         self.rebuild();
+    }
+
+    /// Reads what is behind the card before it shows: `region` (screen pixels: left, top,
+    /// right, bottom) is everywhere it can reach without being dragged, `card` where it opens,
+    /// `scale` its pixels per unit. A card already showing would read itself, so it keeps
+    /// what it read before, fading that out if it has moved.
+    fn look_behind(
+        &mut self,
+        region: (i32, i32, i32, i32),
+        card: (i32, i32, i32, i32),
+        scale: f32,
+    ) {
+        if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            let mut now = RECT::default();
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut now) };
+            if (now.left, now.top) != (card.0, card.1) {
+                self.behind_fade.target = 0.0;
+                self.animate();
+            }
+            return;
+        }
+        let cell = (backdrop::CELL * scale).round() as i32;
+        self.backdrop = unsafe { grab(region, cell) };
+        self.beneath = self
+            .backdrop
+            .as_ref()
+            .map_or_else(Vec::new, |backdrop| backdrop.under(card));
+        self.backdrop_dark = backdrop::dark(&self.beneath);
+        self.behind_fade = Fade::at(1.0);
+        self.refresh_theme();
     }
 
     fn show(&mut self) {
@@ -1574,6 +1715,28 @@ impl App {
         self.rebuild();
         self.fit();
         unsafe {
+            // Where it was last: it may grow right and down to its largest size from there.
+            let mut card = RECT::default();
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(self.hwnd, &mut card).is_ok()
+                && GetMonitorInfoW(monitor, &mut info).as_bool()
+            {
+                let dpi = window_dpi(self.hwnd) as f32 / 96.0;
+                let (wide, tall) = largest(dpi);
+                let screen = info.rcMonitor;
+                let region = (
+                    card.left.max(screen.left),
+                    card.top.max(screen.top),
+                    (card.left + wide).min(screen.right),
+                    (card.top + tall).min(screen.bottom),
+                );
+                let at = (card.left, card.top, card.right, card.bottom);
+                self.look_behind(region, at, dpi * card_scale());
+            }
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
         }
@@ -1619,6 +1782,26 @@ impl App {
                         scale,
                     );
                     let (x, y) = (placed.x, placed.y);
+                    // Above the line, the card grows upwards from its bottom edge until the
+                    // reader turns to it (`pin_top`).
+                    let rise = placed.above.then_some(y + height);
+                    // Everywhere the card can reach without being dragged: right and away from
+                    // the word to its largest size, and above the word down to the work
+                    // area's bottom too, where it grows once the reader turns to it. Read
+                    // before the card moves, so a card already showing knows it has.
+                    let (wide, tall) = largest(dpi as f32 / 96.0);
+                    let (top, bottom) = match rise {
+                        Some(rise) => (rise - tall, work.bottom),
+                        None => (y, y + tall),
+                    };
+                    let screen = info.rcMonitor;
+                    let region = (
+                        x.max(screen.left),
+                        top.max(screen.top),
+                        (x + wide).min(screen.right),
+                        bottom.min(screen.bottom),
+                    );
+                    self.look_behind(region, (x, y, x + width, y + height), scale);
                     let _ = SetWindowPos(
                         self.hwnd,
                         None,
@@ -1628,10 +1811,8 @@ impl App {
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    // Above the line, the card grows upwards from its bottom edge until the
-                    // reader turns to it (`pin_top`).
                     self.floor = None;
-                    self.rise = placed.above.then_some(y + height);
+                    self.rise = rise;
                     self.reserve();
                 }
             }
@@ -1673,6 +1854,11 @@ impl App {
         self.rise = None;
         self.target = None;
         self.frame = Frame::default();
+        // What was behind it goes with it; the next card reads its own.
+        self.backdrop = None;
+        self.beneath = Vec::new();
+        self.backdrop_dark = None;
+        self.behind = Vec::new();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -1906,6 +2092,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_ERASEBKGND => LRESULT(1),
             // Dragged by its search bar: it stays where it is put.
+            // Dragged off what it was measured on, the fill evens out. Not on entering the move
+            // loop: a plain click on the head enters it too, without moving the card.
+            WM_MOVING => {
+                with_app(|app| {
+                    if app.behind_fade.target != 0.0 {
+                        app.behind_fade.target = 0.0;
+                        app.animate();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_ENTERSIZEMOVE => {
                 with_app(|app| {
                     app.rise = None;
@@ -2569,16 +2766,14 @@ pub fn run() -> Result<()> {
         if let Instance::First(event) = launch {
             wait_for_launches(event, hwnd);
         }
+        // The card follows what is behind it (`refresh_theme`); the saved `theme` from 0.3.x
+        // is kept in the file but no longer chooses. Development runs can force one.
         let choice = if flag("--light") {
             ThemeChoice::Light
         } else if flag("--dark") {
             ThemeChoice::Dark
         } else {
-            match preferences.theme.as_str() {
-                "light" => ThemeChoice::Light,
-                "dark" => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
-            }
+            ThemeChoice::System
         };
         // `--scale 80` shows a development run at another size without saving it.
         let scale = option("--scale")
@@ -2638,6 +2833,12 @@ pub fn run() -> Result<()> {
             badge: None,
             floor: None,
             reserve: None,
+            backdrop: None,
+            beneath: Vec::new(),
+            backdrop_dark: None,
+            behind: Vec::new(),
+            glow_colour: None,
+            behind_fade: Fade::at(1.0),
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));

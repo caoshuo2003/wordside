@@ -1,7 +1,6 @@
 //! Lays the card out with DirectWrite and draws it with Direct2D.
 use crate::card::{
-    label_text, places, refers_back, Content, Coverage, SettingsChange, SettingsView, Sound,
-    Verify, THEMES,
+    label_text, places, refers_back, Content, Coverage, SettingsChange, SettingsView, Sound, Verify,
 };
 use crate::motion::{ease_out, indicator, stack, Edge, Fold};
 use crate::presentation::PronunciationChip;
@@ -12,6 +11,7 @@ use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     },
 };
 use windows_numerics::{Matrix3x2, Vector2};
@@ -95,7 +95,8 @@ pub struct Theme {
     line: Rgba,
     /// The highlighted sense's tile on glass.
     hover: Rgba,
-    /// The scroll glow and the lit edge. Fixed for now; it comes from the scene in M4.
+    /// The scroll glow and the lit edge, where the scene behind the card has no colour of
+    /// its own to give them (`Paint::glow_colour`).
     glow: u32,
     /// How much of the fill covers what is behind the glass: soft glass, so a dark window
     /// behind a light card doesn't show through (maintainer, 2026-11-25; PRD 2.4 “玻璃质感”).
@@ -103,6 +104,13 @@ pub struct Theme {
     /// The light along the top edge and the sheen under it, white at this strength.
     rim: f32,
     sheen: f32,
+}
+
+impl Theme {
+    /// The card's own colour, which thickens over a background of the opposite tone.
+    pub fn fill(&self) -> u32 {
+        self.fill
+    }
 }
 
 pub const DARK: Theme = Theme {
@@ -988,50 +996,6 @@ pub fn build_settings(
     finish_row(&mut b, 1, top, y, SettingsChange::Record);
     y += 2.0;
 
-    // The appearance: three segments; the chosen one filled with the accent.
-    let top = y;
-    y += 10.0;
-    let h = title(&mut b, y, "外观")?;
-    y += h + 8.0;
-    let group = rect(text_x, y, right - text_x, 34.0);
-    b.shape(Zone::Body, group, 10.0, Fill::Row);
-    let segment = (group.right - group.left - 6.0) / THEMES.len() as f32;
-    let current = crate::card::theme_index(&settings.theme);
-    for (index, (id, label)) in THEMES.iter().enumerate() {
-        let cell = rect(
-            group.left + 3.0 + segment * index as f32,
-            y + 3.0,
-            segment,
-            28.0,
-        );
-        let chosen = index == current;
-        if chosen {
-            b.shape(Zone::Body, cell, 8.0, Fill::Accent);
-        }
-        let pieces = b.frame.pieces.len();
-        let (w, th) = b.text(
-            Zone::Body,
-            label,
-            0.0,
-            0.0,
-            segment,
-            style(
-                13.0,
-                chosen,
-                if chosen { Ink::OnAccent } else { Ink::Strong },
-            ),
-        )?;
-        b.frame.pieces[pieces].x = cell.left + (segment - w) / 2.0;
-        b.frame.pieces[pieces].y = cell.top + (28.0 - th) / 2.0;
-        // Pushed before the row, so a click on a segment finds it first.
-        b.hit(
-            Zone::Body,
-            cell,
-            Action::Settings(2, SettingsChange::Theme(id)),
-        );
-    }
-    y += 34.0 + 12.0;
-    finish_row(&mut b, 2, top, y, SettingsChange::Nothing);
     y += 8.0;
 
     let (_, h) = b.text(
@@ -1505,6 +1469,23 @@ pub struct Paint<'a> {
     /// While the size changes: its percentage by the bottom-right corner, how strongly it
     /// shows (0 to 1), and whether it is 100%, which shows in the accent colour.
     pub badge: Option<(&'a IDWriteTextLayout, f32, bool)>,
+    /// What the glass lays over itself for what is behind it (glass only).
+    pub behind: Option<Behind<'a>>,
+    /// The scroll glow's and the lit edge's colour, taken from the scene; None for the
+    /// theme's own.
+    pub glow_colour: Option<u32>,
+}
+
+/// The fill thickened and the colour glowing through, cell by cell (`backdrop::layer`):
+/// premultiplied blue, green, red and alpha bytes, `cols` across, the first cell's top-left
+/// corner at `at` and each `cell` across, in the card's units. `strength` fades it out once
+/// the card is dragged off what it was measured on.
+pub struct Behind<'a> {
+    pub cells: &'a [u8],
+    pub cols: usize,
+    pub at: (f32, f32),
+    pub cell: f32,
+    pub strength: f32,
 }
 
 /// The size badge's text, laid out once per change.
@@ -1544,6 +1525,43 @@ unsafe fn linear(
         None,
         &collection,
     )
+}
+
+/// The cells stretched over the card with linear filtering: each blends into the next, so
+/// no grid shows (the prototype blurs its cells).
+unsafe fn draw_behind(target: &ID2D1HwndRenderTarget, behind: &Behind) -> Result<()> {
+    let cols = behind.cols.max(1);
+    let rows = behind.cells.len() / 4 / cols;
+    if rows == 0 {
+        return Ok(());
+    }
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let bitmap = target.CreateBitmap(
+        D2D_SIZE_U {
+            width: cols as u32,
+            height: rows as u32,
+        },
+        Some(behind.cells.as_ptr() as _),
+        cols as u32 * 4,
+        &properties,
+    )?;
+    let (x, y) = behind.at;
+    let to = rect(x, y, cols as f32 * behind.cell, rows as f32 * behind.cell);
+    target.DrawBitmap(
+        &bitmap,
+        Some(&to),
+        behind.strength,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        None,
+    );
+    Ok(())
 }
 
 /// Draws what `draw` paints through a mask: `mask`'s alpha says how much of it shows.
@@ -1593,7 +1611,10 @@ pub fn paint(p: Paint) -> Result<()> {
         edge,
         pulse,
         badge,
+        behind,
+        glow_colour,
     } = p;
+    let glow_colour = glow_colour.unwrap_or(theme.glow);
     // Text lands on whole pixels, so whatever moves with it does too.
     let mut dpi = (96.0, 96.0);
     unsafe { target.GetDpi(&mut dpi.0, &mut dpi.1) };
@@ -1641,6 +1662,9 @@ pub fn paint(p: Paint) -> Result<()> {
             target.Clear(Some(&color(0, 0.0)));
             let fill = brush(theme.fill, theme.glass)?;
             target.FillRectangle(&rect(0.0, 0.0, WIDTH + 2.0, 4000.0), &fill);
+            if let Some(behind) = behind.filter(|behind| behind.strength > 0.0) {
+                draw_behind(target, &behind)?;
+            }
             // A soft sheen from the top and a lit top edge: glass catching the light.
             let sheen = linear(
                 target,
@@ -1869,7 +1893,7 @@ pub fn paint(p: Paint) -> Result<()> {
                 let core = rect(WIDTH - 8.0, top, 3.0, length);
                 let light = linear(
                     target,
-                    &stops(theme.glow, &[(0.0, 0.0), (0.5, 0.8), (1.0, 0.0)]),
+                    &stops(glow_colour, &[(0.0, 0.0), (0.5, 0.8), (1.0, 0.0)]),
                     Vector2 { X: 0.0, Y: top },
                     Vector2 {
                         X: 0.0,
@@ -1902,7 +1926,7 @@ pub fn paint(p: Paint) -> Result<()> {
                     (bottom - height, bottom)
                 }
             };
-            let list = stops(theme.glow, &[(0.0, 0.3), (0.7, 0.0)]);
+            let list = stops(glow_colour, &[(0.0, 0.3), (0.7, 0.0)]);
             let collection = target.CreateGradientStopCollection(
                 &list,
                 D2D1_GAMMA_2_2,

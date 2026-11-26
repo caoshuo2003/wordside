@@ -458,13 +458,6 @@ pub fn sense_text(definition: &Definition) -> String {
     .join("\r\n")
 }
 
-/// The appearance choices, in the order the settings page shows them.
-pub const THEMES: [(&str, &str); 3] = [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
-
-pub fn theme_index(theme: &str) -> usize {
-    THEMES.iter().position(|(id, _)| *id == theme).unwrap_or(0)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsKey {
     Up,
@@ -483,10 +476,10 @@ pub enum SettingsChange {
     ToggleAuto,
     Record,
     StopRecording,
-    Theme(&'static str),
 }
 
-/// The settings page: auto lookup, the lookup shortcut and the appearance, one per row.
+/// The settings page: auto lookup and the lookup shortcut, one per row. The appearance
+/// follows what is behind the card (PRD 2.4 “外观”), so it has no row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingsView {
     pub row: usize,
@@ -497,16 +490,15 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub const ROWS: usize = 3;
+    pub const ROWS: usize = 2;
 
-    pub fn key(&mut self, key: SettingsKey, theme: &str) -> SettingsChange {
+    pub fn key(&mut self, key: SettingsKey) -> SettingsChange {
         if self.recording {
             return match key {
                 SettingsKey::Escape => SettingsChange::StopRecording,
                 _ => SettingsChange::Nothing,
             };
         }
-        let current = theme_index(theme);
         match key {
             SettingsKey::Up => {
                 self.row = self.row.saturating_sub(1);
@@ -519,15 +511,8 @@ impl SettingsView {
             SettingsKey::Escape => SettingsChange::Close,
             SettingsKey::Enter => match self.row {
                 0 => SettingsChange::ToggleAuto,
-                1 => SettingsChange::Record,
-                _ => SettingsChange::Theme(THEMES[(current + 1) % THEMES.len()].0),
+                _ => SettingsChange::Record,
             },
-            SettingsKey::Left if self.row == 2 && current > 0 => {
-                SettingsChange::Theme(THEMES[current - 1].0)
-            }
-            SettingsKey::Right if self.row == 2 && current + 1 < THEMES.len() => {
-                SettingsChange::Theme(THEMES[current + 1].0)
-            }
             SettingsKey::Left | SettingsKey::Right => SettingsChange::Nothing,
         }
     }
@@ -1064,58 +1049,29 @@ mod tests {
     #[test]
     fn the_settings_page_moves_by_row_and_each_row_has_its_change() {
         let mut page = SettingsView::default();
-        assert_eq!(page.key(SettingsKey::Up, "system"), SettingsChange::Nothing);
+        assert_eq!(page.key(SettingsKey::Up), SettingsChange::Nothing);
         assert_eq!(page.row, 0);
-        assert_eq!(
-            page.key(SettingsKey::Enter, "system"),
-            SettingsChange::ToggleAuto
-        );
-        page.key(SettingsKey::Down, "system");
-        assert_eq!(
-            page.key(SettingsKey::Enter, "system"),
-            SettingsChange::Record
-        );
-        page.key(SettingsKey::Down, "system");
-        page.key(SettingsKey::Down, "system");
-        assert_eq!(page.row, 2, "the last row stays selected");
-        assert_eq!(
-            page.key(SettingsKey::Escape, "system"),
-            SettingsChange::Close
-        );
+        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::ToggleAuto);
+        page.key(SettingsKey::Down);
+        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::Record);
+        page.key(SettingsKey::Down);
+        assert_eq!(page.row, 1, "the last row stays selected");
+        assert_eq!(page.key(SettingsKey::Escape), SettingsChange::Close);
     }
 
+    // Catches: an appearance row left behind on the page (PRD 2.4 “外观”: the card follows
+    // what is behind it), reachable by Down or changed by Left and Right.
     #[test]
-    fn the_appearance_row_steps_through_the_choices() {
+    fn the_settings_page_has_no_appearance_row() {
         let mut page = SettingsView {
-            row: 2,
+            row: 1,
             ..Default::default()
         };
-        assert_eq!(
-            page.key(SettingsKey::Right, "system"),
-            SettingsChange::Theme("light")
-        );
-        assert_eq!(
-            page.key(SettingsKey::Left, "light"),
-            SettingsChange::Theme("system")
-        );
-        assert_eq!(
-            page.key(SettingsKey::Left, "system"),
-            SettingsChange::Nothing
-        );
-        assert_eq!(
-            page.key(SettingsKey::Right, "dark"),
-            SettingsChange::Nothing
-        );
-        assert_eq!(
-            page.key(SettingsKey::Enter, "dark"),
-            SettingsChange::Theme("system"),
-            "Enter wraps"
-        );
-        page.row = 0;
-        assert_eq!(
-            page.key(SettingsKey::Right, "system"),
-            SettingsChange::Nothing
-        );
+        assert_eq!(page.key(SettingsKey::Down), SettingsChange::Nothing);
+        assert_eq!(page.row, 1, "the shortcut is the last row");
+        assert_eq!(page.key(SettingsKey::Right), SettingsChange::Nothing);
+        assert_eq!(page.key(SettingsKey::Left), SettingsChange::Nothing);
+        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::Record);
     }
 
     #[test]
@@ -1131,13 +1087,10 @@ mod tests {
             SettingsKey::Enter,
             SettingsKey::Left,
         ] {
-            assert_eq!(page.key(key, "system"), SettingsChange::Nothing);
+            assert_eq!(page.key(key), SettingsChange::Nothing);
         }
         assert_eq!(page.row, 1);
-        assert_eq!(
-            page.key(SettingsKey::Escape, "system"),
-            SettingsChange::StopRecording
-        );
+        assert_eq!(page.key(SettingsKey::Escape), SettingsChange::StopRecording);
     }
 
     #[test]
