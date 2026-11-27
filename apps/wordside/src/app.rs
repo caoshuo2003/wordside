@@ -3,22 +3,19 @@ use crate::{
     audio::{self, Speaker},
     backdrop::{self, Backdrop, Rgb},
     capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
-    card::{
-        allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
-        SettingsKey, SettingsView, Sound, Verify,
-    },
+    card::{allowed_link, sense_text, Content, EntryView, FailureView, Sound, Verify},
     dictionary, dismiss_guard,
     entry::{read_api_entry, Entry, LookupError},
     menu,
     motion::{Fade, Resize, Scene, RESIZE_TIME},
-    placement,
-    presentation::shortcut_notice,
+    panel, placement,
     render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
     service::Service,
-    settings::{self, Settings},
+    settings::{self, Appearance, Settings},
+    settings_page::{PageChange, Reason},
     size,
-    tray::{self, Command, WM_TRAY},
+    tray::{self, WM_TRAY},
     verify,
 };
 use serde_json::json;
@@ -133,13 +130,6 @@ fn runtime() -> &'static (tokio::runtime::Runtime, Arc<Service>) {
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ThemeChoice {
-    System,
-    Light,
-    Dark,
-}
-
 struct App {
     hwnd: HWND,
     d2d: ID2D1Factory,
@@ -173,7 +163,10 @@ struct App {
     /// whether it has moved far enough to be a drag rather than a click.
     strip_press: Option<(Strip, f32, f32, bool)>,
     pinned: bool,
-    choice: ThemeChoice,
+    /// What chooses the shade: 外观 on the settings page, or `--light` / `--dark`.
+    choice: Appearance,
+    /// `--light` or `--dark` was given: the setting is saved but doesn't apply.
+    forced: bool,
     dark: bool,
     glass: bool,
     serial: u64,
@@ -192,7 +185,6 @@ struct App {
     settings: Settings,
     settings_path: Option<PathBuf>,
     /// The settings page, while it is open in place of the card.
-    page: Option<SettingsView>,
     /// The capture thread's side of the state; None in development runs, which don't capture.
     bridge: Option<Arc<Bridge>>,
     /// The input hooks could not be installed, so automatic lookup can't work.
@@ -257,7 +249,7 @@ fn bridge_for(hwnd: HWND, settings: &Settings, status_file: PathBuf) -> Arc<Brid
     })
 }
 
-fn flag(name: &str) -> bool {
+pub(crate) fn flag(name: &str) -> bool {
     std::env::args().any(|arg| arg == name)
 }
 
@@ -274,7 +266,7 @@ fn largest(dpi: f32) -> (i32, i32) {
 /// Reads the screen in `region` (left, top, right, bottom) and averages it in cells of
 /// `cell` pixels, before the card shows there. Only the averages are kept, in memory; the
 /// pixels are let go here. None when the screen can't be read (a secure desktop).
-unsafe fn grab(region: (i32, i32, i32, i32), cell: i32) -> Option<Backdrop> {
+pub(crate) unsafe fn grab(region: (i32, i32, i32, i32), cell: i32) -> Option<Backdrop> {
     let (left, top, right, bottom) = region;
     let (width, height) = (right - left, bottom - top);
     if width <= 0 || height <= 0 || cell <= 0 {
@@ -459,7 +451,7 @@ pub fn light_taskbar() -> bool {
     personalize(w!("SystemUsesLightTheme")) == Some(1)
 }
 
-fn personalize(value: windows::core::PCWSTR) -> Option<u32> {
+pub(crate) fn personalize(value: windows::core::PCWSTR) -> Option<u32> {
     let mut data = 0u32;
     let mut size = size_of::<u32>() as u32;
     let status = unsafe {
@@ -541,9 +533,9 @@ impl App {
     /// background can't tell (PRD 2.4 “外观”); `--dark` and `--light` force one.
     fn refresh_theme(&mut self) {
         self.dark = match self.choice {
-            ThemeChoice::Dark => true,
-            ThemeChoice::Light => false,
-            ThemeChoice::System => self
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::Auto => self
                 .backdrop_dark
                 .unwrap_or_else(|| personalize(w!("AppsUseLightTheme")) == Some(0)),
         };
@@ -574,17 +566,14 @@ impl App {
     fn rebuild(&mut self) {
         let before = self.frame.height();
         let shown = self.resize.map_or(before, |resize| resize.at(before));
-        let frame = match &self.page {
-            Some(page) => render::build_settings(&self.dwrite, page, &self.settings),
-            None => render::build(
-                &self.dwrite,
-                &self.content,
-                render::Head {
-                    typing: self.typing.as_deref(),
-                    query: &self.query,
-                },
-            ),
-        };
+        let frame = render::build(
+            &self.dwrite,
+            &self.content,
+            render::Head {
+                typing: self.typing.as_deref(),
+                query: &self.query,
+            },
+        );
         if let Ok(frame) = frame {
             self.frame = frame;
         }
@@ -608,8 +597,8 @@ impl App {
     /// New content, another part of speech or another page: the list starts at the top,
     /// with nothing moving.
     fn restart(&mut self) {
-        let (count, open) = match (&self.content, &self.page) {
-            (Content::Entry(view), None) => (view.visible().len(), view.open.clone()),
+        let (count, open) = match &self.content {
+            Content::Entry(view) => (view.visible().len(), view.open.clone()),
             _ => (0, BTreeSet::new()),
         };
         self.scene.reset(count, &open);
@@ -661,7 +650,7 @@ impl App {
             .map_or(0.0, |last| (now - last).as_secs_f32())
             .min(0.1);
         self.clock = Some(now);
-        if let (Content::Entry(view), None) = (&self.content, &self.page) {
+        if let Content::Entry(view) = &self.content {
             self.scene.aim(view.active, &view.open);
         }
         let mut moving = self.scene.step(dt);
@@ -698,7 +687,7 @@ impl App {
     /// word does; only what doesn't fit there scrolls (the same day: kept above the line it
     /// stayed as flat as the part of speech it opened on, “太扁了”, and had to be dragged).
     fn pin_top(&mut self) {
-        if self.page.is_some() || !matches!(self.content, Content::Entry(_)) {
+        if !matches!(self.content, Content::Entry(_)) {
             return;
         }
         if let Some(bottom) = self.rise.take() {
@@ -1217,19 +1206,6 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Sound(index) => self.toggle_sound(index),
-            Action::Licenses => open_licenses(),
-            Action::Settings(row, change) => {
-                if let Some(page) = &mut self.page {
-                    // A click elsewhere while recording leaves the old shortcut in place.
-                    if page.recording {
-                        self.stop_recording();
-                    }
-                }
-                if let Some(page) = &mut self.page {
-                    page.row = row;
-                }
-                self.change(change);
-            }
             Action::Tab(tab) => {
                 // The readings change with the tab, so whatever plays belongs to the old one.
                 self.stop_sound();
@@ -1282,20 +1258,10 @@ impl App {
     }
 
     fn key(&mut self, key: u16) {
-        if let Some(page) = &self.page {
-            if page.recording {
-                self.record_key(key);
-            } else {
-                self.settings_key(key);
-            }
-            return;
-        }
         self.pin_top();
         let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-        if ctrl && key == VK_OEM_COMMA.0 {
-            self.open_settings();
-        } else if ctrl && (key == 0x30 || key == VK_NUMPAD0.0) {
+        if ctrl && (key == 0x30 || key == VK_NUMPAD0.0) {
             // Back to 100% (PRD 2.4 “卡片大小”).
             self.set_scale(size::DEFAULT, true);
         } else if key == VK_ESCAPE.0 {
@@ -1400,11 +1366,8 @@ impl App {
     }
 
     /// The right-click menu for the point `at` (screen pixels), or for the selected row
-    /// when it came from the keyboard. Empty on the settings page.
+    /// when it came from the keyboard. Settings open from the tray only (2026-11-27).
     fn context_menu(&self, at: Option<POINT>) -> Vec<(String, Option<Pick>)> {
-        if self.page.is_some() {
-            return Vec::new();
-        }
         let mut items: Vec<(String, Option<Pick>)> = Vec::new();
         let mut source = None;
         if let Content::Entry(view) = &self.content {
@@ -1456,7 +1419,6 @@ impl App {
         if CARD_PERCENT.load(Ordering::Relaxed) != 100 {
             items.push(("恢复默认大小\tCtrl+0".into(), Some(Pick::DefaultSize)));
         }
-        items.push(("设置\tCtrl+,".into(), Some(Pick::Settings)));
         items
     }
 
@@ -1466,7 +1428,6 @@ impl App {
                 write_clipboard_text(self.hwnd, &text);
             }
             Pick::Open(url) => self.act(Action::Open(url)),
-            Pick::Settings => self.open_settings(),
             Pick::DefaultSize => self.set_scale(size::DEFAULT, true),
             Pick::Pin => {
                 self.pinned = !self.pinned;
@@ -1492,8 +1453,6 @@ impl App {
             .is_some_and(|path| settings::save(path, &next).is_ok());
         if saved {
             self.settings = next;
-        } else if let Some(page) = &mut self.page {
-            page.notice = Some("设置未能保存，请稍后再试。".into());
         }
         saved
     }
@@ -1534,141 +1493,70 @@ impl App {
     /// Another program may hold the saved shortcut; say so where it can be seen.
     fn report_blocked_hotkey(&self) {
         if let Some(hotkey) = self.tray_status().blocked_hotkey {
+            // Windows already names the app above the title (2026-11-27 final design).
             tray::warn(
                 self.hwnd,
                 self.tray_status(),
-                "WordSide 的快捷键不可用",
-                &format!("{hotkey} 已被其他程序占用（比如截图工具）。点这里换一个组合，也可以先左键点托盘图标查词。"),
+                "快捷键不可用",
+                &format!(
+                    "{} 已被其他程序占用。点这里换一个。",
+                    crate::settings_page::spaced(hotkey)
+                ),
             );
         }
     }
 
-    fn open_settings(&mut self) {
-        let notice = self
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.hotkeys.status().error)
-            .filter(|_| !self.settings.lookup_hotkey.is_empty())
-            .map(|error| shortcut_notice(&error).to_owned());
-        self.page = Some(SettingsView {
-            notice,
-            ..Default::default()
-        });
-        self.restart();
-        self.rebuild();
+    /// What the settings page shows of the app.
+    fn snapshot(&self) -> panel::Snapshot {
+        let hotkey = self.settings.lookup_hotkey.clone();
+        panel::Snapshot {
+            enabled: self.settings.enabled,
+            blocked: !hotkey.is_empty() && !self.hotkey_active(),
+            hotkey,
+            appearance: self.settings.appearance(),
+            shade: match self.choice {
+                Appearance::Light => Some(false),
+                Appearance::Dark => Some(true),
+                Appearance::Auto => None,
+            },
+        }
     }
 
-    fn close_settings(&mut self) {
-        if self.page.as_ref().is_some_and(|page| page.recording) {
-            self.stop_recording();
-        }
-        self.page = None;
-        self.restart();
-        self.rebuild();
-    }
-
-    fn change(&mut self, change: SettingsChange) {
-        match change {
-            SettingsChange::Nothing => {}
-            SettingsChange::Close => self.close_settings(),
-            SettingsChange::ToggleAuto => self.toggle_auto(),
-            SettingsChange::StopRecording => self.stop_recording(),
-            SettingsChange::Record => {
-                if let Some(page) = &mut self.page {
-                    page.recording = true;
-                    page.notice = None;
-                }
-            }
-        }
-        if self.page.is_some() {
+    /// 外观 on the settings page: saved, and an open card changes with it.
+    fn set_appearance(&mut self, appearance: Appearance) {
+        let mut next = self.settings.clone();
+        next.theme = appearance.setting().into();
+        if self.save(next) && !self.forced {
+            self.choice = appearance;
+            self.refresh_theme();
             self.rebuild();
+            invalidate(self.hwnd);
         }
-    }
-
-    fn stop_recording(&mut self) {
-        if let Some(page) = &mut self.page {
-            page.recording = false;
-        }
-        // The tooltip stops naming a blocked shortcut once a working one is saved.
-        tray::update(self.hwnd, self.tray_status());
     }
 
     /// Registers `text` and saves it as one transaction, as 0.2.0 does: prepared on the
     /// capture thread, saved, then committed; a failed save rolls the registration back.
-    fn apply_hotkey(&mut self, text: String) -> Option<String> {
-        let parsed = match shortcut::parse(&text) {
-            Ok(parsed) => parsed,
-            Err(error) => return Some(shortcut_notice(&error).into()),
-        };
+    /// Empty turns the shortcut off.
+    fn apply_hotkey(&mut self, text: String) -> std::result::Result<(), Reason> {
+        let parsed = shortcut::parse(&text).map_err(|error| Reason::from_error(&error))?;
         let Some(bridge) = self.bridge.clone() else {
-            return Some(shortcut_notice("未响应").into());
+            return Err(Reason::NotSaved);
         };
-        let prepared = match bridge.hotkeys.prepare(parsed) {
-            Ok(prepared) => prepared,
-            Err(error) => return Some(shortcut_notice(&error).into()),
-        };
+        let prepared = bridge
+            .hotkeys
+            .prepare(parsed)
+            .map_err(|error| Reason::from_error(&error))?;
         let mut next = self.settings.clone();
         next.lookup_hotkey = text;
         if !self.save(next) {
             // Dropping the prepared registration puts the old shortcut back.
-            return Some("快捷键未能保存，请稍后再试。".into());
+            return Err(Reason::NotSaved);
         }
         let committed = prepared.commit();
         bridge.capture_epoch.fetch_add(1, Ordering::SeqCst);
-        committed.err().map(|error| shortcut_notice(&error).into())
-    }
-
-    /// A key while recording. The new shortcut replaces the old one only once it is both
-    /// registered and saved; otherwise the old one stays and the reason shows.
-    fn record_key(&mut self, key: u16) {
-        let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
-        let (ctrl, alt, shift) = (down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT));
-        let text = if key == VK_ESCAPE.0 {
-            self.stop_recording();
-            self.rebuild();
-            return;
-        } else if key == VK_BACK.0 && !ctrl && !alt && !shift {
-            String::new()
-        } else {
-            let Some(combo) = pressed_combo(ctrl, alt, shift, key) else {
-                return;
-            };
-            match shortcut::parse(&combo) {
-                Ok(Some(hotkey)) => hotkey.text,
-                Ok(None) => String::new(),
-                Err(error) => {
-                    if let Some(page) = &mut self.page {
-                        page.notice = Some(shortcut_notice(&error).to_owned());
-                    }
-                    self.rebuild();
-                    return;
-                }
-            }
-        };
-        let notice = self.apply_hotkey(text);
-        self.stop_recording();
-        if let Some(page) = &mut self.page {
-            page.notice = notice;
-        }
-        self.rebuild();
-    }
-
-    fn settings_key(&mut self, key: u16) {
-        let key = match VIRTUAL_KEY(key) {
-            VK_UP => SettingsKey::Up,
-            VK_DOWN => SettingsKey::Down,
-            VK_LEFT => SettingsKey::Left,
-            VK_RIGHT => SettingsKey::Right,
-            VK_RETURN | VK_SPACE => SettingsKey::Enter,
-            VK_ESCAPE => SettingsKey::Escape,
-            _ => return,
-        };
-        let Some(page) = &mut self.page else {
-            return;
-        };
-        let change = page.key(key);
-        self.change(change);
-        self.rebuild();
+        // The tooltip stops naming a blocked shortcut once a working one is saved.
+        tray::update(self.hwnd, self.tray_status());
+        committed.map_err(|error| Reason::from_error(&error))
     }
 
     /// Reads what is behind the card before it shows: `region` (screen pixels: left, top,
@@ -1836,9 +1724,6 @@ impl App {
     fn put_away(&mut self) {
         self.guard = None;
         self.floor = None;
-        if self.page.is_some() {
-            self.close_settings();
-        }
         self.stop_sound();
         // A hidden card plays nothing, so its audio stream closes now.
         self.speaker = None;
@@ -1877,9 +1762,6 @@ impl Card for App {
     }
 
     fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, _manual: bool) {
-        if self.page.is_some() {
-            self.close_settings();
-        }
         self.query = word.to_owned();
         self.typing = None;
         self.look_up(false, true);
@@ -1887,9 +1769,6 @@ impl Card for App {
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
-        if self.page.is_some() {
-            self.close_settings();
-        }
         self.query.clear();
         // Nothing was read, so the word's place is ready for typing one.
         self.typing = Some(String::new());
@@ -1947,7 +1826,7 @@ fn pace(hwnd: HWND) {
 
 /// Shows the third-party notices in the default text editor. They are too long for the
 /// card, so they go to a file in the temporary folder, rewritten each time.
-fn open_licenses() {
+pub(crate) fn open_licenses() {
     let path = std::env::temp_dir().join("WordSide-THIRD-PARTY-LICENSES.txt");
     if std::fs::write(&path, crate::cli::licenses()).is_ok() {
         unsafe {
@@ -1968,7 +1847,6 @@ fn open_licenses() {
 enum Pick {
     Copy(String),
     Open(String),
-    Settings,
     Pin,
     DefaultSize,
 }
@@ -2022,6 +1900,39 @@ fn read_clipboard_text() -> Option<String> {
 }
 
 /// Returns false when a message arrives while the app is already borrowed.
+/// The settings page's copy of the app, taken and let go.
+fn app_snapshot() -> Option<panel::Snapshot> {
+    let mut snap = None;
+    with_app(|app| snap = Some(app.snapshot()));
+    snap
+}
+
+/// A change made on the settings page. Runs with the page let go; the app is borrowed only
+/// while it changes, and the page hears back after.
+pub(crate) fn panel_change(change: PageChange) {
+    match change {
+        PageChange::Nothing | PageChange::Close => {}
+        PageChange::Licenses => open_licenses(),
+        PageChange::ToggleAuto => {
+            update_and_fit(|app| app.toggle_auto());
+        }
+        PageChange::Appearance(appearance) => {
+            update_and_fit(|app| app.set_appearance(appearance));
+        }
+        PageChange::Apply(text) => {
+            let mut result = Err(Reason::NotSaved);
+            with_app(|app| result = app.apply_hotkey(text.clone()));
+            if let Some(snap) = app_snapshot() {
+                panel::applied(&text, result, snap);
+            }
+            return;
+        }
+    }
+    if let Some(snap) = app_snapshot() {
+        panel::sync(snap);
+    }
+}
+
 fn with_app(run: impl FnOnce(&mut App)) -> bool {
     APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut app) => {
@@ -2124,7 +2035,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut head = 0.0;
                 with_app(|app| {
                     over_action = app.frame.hit(x, y, app.scene.glide.pos).is_some()
-                        || (app.page.is_none() && grip_at(x, y, app.frame.height()).is_some());
+                        || grip_at(x, y, app.frame.height()).is_some();
                     head = app.frame.head_height();
                 });
                 // Dragged by its head, around the word: it stays where it is put.
@@ -2145,12 +2056,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut grip = None;
                 with_app(|app| {
                     over_action = app.frame.clickable(x, y, app.scene.glide.pos);
-                    grip = app.size_drag.map(|drag| drag.grip).or_else(|| {
-                        app.page
-                            .is_none()
-                            .then(|| grip_at(x, y, app.frame.height()))
-                            .flatten()
-                    });
+                    grip = app
+                        .size_drag
+                        .map(|drag| drag.grip)
+                        .or_else(|| grip_at(x, y, app.frame.height()));
                     // A card that grows upwards only resizes sideways.
                     if app.rise.is_some() {
                         grip = grip.map(|_| Grip::Edge);
@@ -2173,9 +2082,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // there puts it back to 100% (PRD 2.4 “卡片大小”).
                 let mut resizing = false;
                 update_and_fit(|app| {
-                    if app.page.is_some() {
-                        return;
-                    }
                     let Some(grip) = grip_at(x, y, app.frame.height()) else {
                         return;
                     };
@@ -2393,9 +2299,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 const MK_CONTROL: usize = 0x0008;
                 if msg == WM_MOUSEWHEEL && wparam.0 & MK_CONTROL != 0 {
                     update_and_fit(|app| {
-                        if app.page.is_some() {
-                            return;
-                        }
                         app.zoom_notches += notches;
                         let steps = app.zoom_notches.trunc();
                         if steps != 0.0 {
@@ -2430,9 +2333,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_CHAR => {
                 let c = char::from_u32(wparam.0 as u32).unwrap_or('\0');
                 update_and_fit(|app| {
-                    if app.page.is_some() {
-                        return;
-                    }
                     app.pin_top();
                     if c == '\u{8}' {
                         let Some(typed) = &mut app.typing else {
@@ -2493,19 +2393,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            // Alt combinations arrive as system keys; only recording a shortcut wants them.
-            WM_SYSKEYDOWN | WM_SYSCHAR => {
-                let mut recording = false;
-                with_app(|app| recording = app.page.as_ref().is_some_and(|page| page.recording));
-                if !recording {
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                }
-                if msg == WM_SYSKEYDOWN {
-                    let key = wparam.0 as u16;
-                    update_and_fit(|app| app.key(key));
-                }
-                LRESULT(0)
-            }
             WM_ACTIVATE => {
                 if wparam.0 & 0xffff == WA_INACTIVE as usize {
                     with_app(|app| {
@@ -2527,48 +2414,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 with_app(|app| app.show());
                 LRESULT(0)
             }
+            // Version 4 of the tray (`tray::add`): the event is in the low word of `lparam`, the
+            // icon's place in `wparam`. A click or Enter on the icon opens or closes the
+            // settings page; the right button or the menu key shows the menu, only 退出.
             WM_TRAY => {
+                let at = POINT {
+                    x: (wparam.0 & 0xffff) as i16 as i32,
+                    y: ((wparam.0 >> 16) & 0xffff) as i16 as i32,
+                };
                 match (lparam.0 as u32) & 0xffff {
-                    WM_LBUTTONUP => {
-                        with_app(|app| app.show());
+                    tray::NIN_SELECT | tray::NIN_KEYSELECT => {
+                        if let Some(snap) = app_snapshot() {
+                            panel::tray_click(snap, at);
+                        }
                     }
-                    // The blocked-shortcut notification: straight to the shortcut setting.
+                    // The blocked-shortcut notification: straight into recording a new one.
                     tray::NIN_BALLOONUSERCLICK => {
-                        update_and_fit(|app| {
-                            app.open_settings();
-                            if let Some(page) = &mut app.page {
-                                page.row = 1;
-                            }
-                            app.rebuild();
-                            app.show();
-                        });
+                        if let Some(snap) = app_snapshot() {
+                            panel::open(snap, true, menu::cursor());
+                        }
                     }
-                    WM_RBUTTONUP => {
-                        let (mut enabled, mut hotkey) = (false, String::new());
-                        with_app(|app| {
-                            enabled = app.settings.enabled;
-                            if app.hotkey_active() {
-                                hotkey = app.settings.lookup_hotkey.clone();
-                            }
-                        });
+                    WM_CONTEXTMENU => {
+                        panel::close();
                         // The menu runs its own message loop, so the app is not borrowed here.
-                        match tray::menu(hwnd, enabled, &hotkey) {
-                            Some(Command::ToggleAuto) => {
-                                with_app(|app| app.toggle_auto());
-                            }
-                            Some(Command::Lookup) => {
-                                with_app(|app| app.show());
-                            }
-                            Some(Command::Quit) => {
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            Some(Command::Settings) => {
-                                update_and_fit(|app| {
-                                    app.open_settings();
-                                    app.show();
-                                });
-                            }
-                            None => {}
+                        if tray::menu(hwnd, at) == Some(tray::Command::Quit) {
+                            let _ = DestroyWindow(hwnd);
                         }
                     }
                     _ => {}
@@ -2588,6 +2458,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     // The taskbar may have switched between light and dark.
                     tray::update(app.hwnd, app.tray_status());
                 });
+                if let Some(snap) = app_snapshot() {
+                    panel::sync(snap);
+                }
                 LRESULT(0)
             }
             WM_RESULT => {
@@ -2609,6 +2482,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                panel::destroy();
                 tray::remove(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -2698,7 +2572,7 @@ pub fn run() -> Result<()> {
         return crate::icon::export(std::path::Path::new(&path));
     }
     // Development runs show saved data and may sit beside the real app.
-    let development = ["--payload", "--parse", "--first-paint"]
+    let development = ["--payload", "--parse", "--first-paint", "--settings"]
         .into_iter()
         .any(flag);
     let launch = if development {
@@ -2766,14 +2640,15 @@ pub fn run() -> Result<()> {
         if let Instance::First(event) = launch {
             wait_for_launches(event, hwnd);
         }
-        // The card follows what is behind it (`refresh_theme`); the saved `theme` from 0.3.x
-        // is kept in the file but no longer chooses. Development runs can force one.
+        // 外观 on the settings page (`theme`, 0.3.x's field): 自动 follows what is behind the
+        // card (`refresh_theme`). Development runs can force one without saving it.
+        let forced = flag("--light") || flag("--dark");
         let choice = if flag("--light") {
-            ThemeChoice::Light
+            Appearance::Light
         } else if flag("--dark") {
-            ThemeChoice::Dark
+            Appearance::Dark
         } else {
-            ThemeChoice::System
+            preferences.appearance()
         };
         // `--scale 80` shows a development run at another size without saving it.
         let scale = option("--scale")
@@ -2809,6 +2684,7 @@ pub fn run() -> Result<()> {
             strip_press: None,
             pinned: false,
             choice,
+            forced,
             dark: true,
             glass,
             serial: 0,
@@ -2822,7 +2698,6 @@ pub fn run() -> Result<()> {
             clips: HashMap::new(),
             settings: preferences,
             settings_path,
-            page: None,
             bridge,
             capture_down: false,
             rise: None,
@@ -2842,6 +2717,7 @@ pub fn run() -> Result<()> {
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        panel::create()?;
         with_app(|app| {
             tray::add(app.hwnd, app.tray_status());
             // The capture thread registers the shortcut; look a moment later.
@@ -2849,7 +2725,12 @@ pub fn run() -> Result<()> {
         });
         // A normal start waits in the tray; the shortcut, the tray or another launch shows
         // the card. Development runs show their data right away.
-        if development {
+        if flag("--settings") {
+            // `--settings` (development): the settings page, as a tray click opens it.
+            if let Some(snap) = app_snapshot() {
+                panel::open(snap, flag("--recording"), menu::cursor());
+            }
+        } else if development {
             with_app(|app| app.show());
             // `--above`: the sample card behaves as one that opened above a word, growing
             // upwards from the word's line, to check `pin_top` without a selection. The line

@@ -1,10 +1,7 @@
 //! Lays the card out with DirectWrite and draws it with Direct2D.
-use crate::card::{
-    label_text, places, refers_back, Content, Coverage, SettingsChange, SettingsView, Sound, Verify,
-};
+use crate::card::{label_text, places, refers_back, Content, Coverage, Sound, Verify};
 use crate::motion::{ease_out, indicator, stack, Edge, Fold};
 use crate::presentation::PronunciationChip;
-use crate::settings::Settings;
 use std::{mem::ManuallyDrop, sync::OnceLock};
 use windows::{
     core::{w, Interface, Result, BOOL, PCWSTR},
@@ -89,8 +86,6 @@ pub struct Theme {
     muted: u32,
     accent: u32,
     on_accent: u32,
-    /// A change that didn't take, such as a shortcut another program holds.
-    warn: u32,
     row: Rgba,
     line: Rgba,
     /// The highlighted sense's tile on glass.
@@ -120,7 +115,6 @@ pub const DARK: Theme = Theme {
     muted: 0xc3cad3,
     accent: 0x7fd0ff,
     on_accent: 0x10141a,
-    warn: 0xffc48a,
     row: Rgba(0xffffff, 0.11),
     line: Rgba(0xffffff, 0.14),
     hover: Rgba(0xffffff, 0.09),
@@ -136,7 +130,6 @@ pub const LIGHT: Theme = Theme {
     muted: 0x454d57,
     accent: 0x0a5f9f,
     on_accent: 0xffffff,
-    warn: 0x8a3d00,
     row: Rgba(0x000000, 0.07),
     line: Rgba(0x000000, 0.11),
     hover: Rgba(0xffffff, 0.82),
@@ -153,7 +146,6 @@ enum Ink {
     Muted,
     Accent,
     OnAccent,
-    Warn,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -162,8 +154,6 @@ enum Fill {
     Accent,
     /// The accent, faint: behind a reading that is playing.
     Tint,
-    Muted,
-    OnAccent,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -205,15 +195,12 @@ pub enum Action {
     Verify,
     Open(String),
     Sound(usize),
-    Licenses,
-    /// A click on a settings row: select it, then make the change.
-    Settings(usize, SettingsChange),
 }
 
 impl Action {
-    /// The readings and settings rows tint under the mouse. Senses have their own highlight.
+    /// The readings tint under the mouse. Senses have their own highlight.
     fn tints(&self) -> bool {
-        matches!(self, Action::Settings(..) | Action::Sound(_))
+        matches!(self, Action::Sound(_))
     }
 }
 
@@ -858,191 +845,6 @@ const fn moved(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
 }
 
 /// The settings page in place of the card: a title row, three setting rows, the version.
-pub fn build_settings(
-    dwrite: &IDWriteFactory,
-    view: &SettingsView,
-    settings: &Settings,
-) -> Result<Frame> {
-    let mut b = Builder {
-        dwrite,
-        frame: Frame::default(),
-        row: None,
-        example: false,
-    };
-    b.text(
-        Zone::Head,
-        "设置",
-        PAD,
-        15.0,
-        200.0,
-        style(17.0, false, Ink::Strong),
-    )?;
-    let text_x = PAD + 6.0;
-    let row_w = WIDTH - 16.0;
-    let right = WIDTH - PAD - 4.0;
-    let mut y = 6.0;
-    // Each row: its top, then the title and the line under it; the control sits on the right.
-    let title = |b: &mut Builder, y: f32, text: &str| -> Result<f32> {
-        Ok(b.text(
-            Zone::Body,
-            text,
-            text_x,
-            y,
-            200.0,
-            style(14.0, true, Ink::Strong),
-        )?
-        .1)
-    };
-    let finish_row =
-        |b: &mut Builder, index: usize, top: f32, bottom: f32, change: SettingsChange| {
-            let row = rect(8.0, top, row_w, bottom - top);
-            if index == view.row {
-                b.frame.selected = Some((top, bottom));
-            }
-            b.hit(Zone::Body, row, Action::Settings(index, change));
-        };
-
-    // Automatic lookup, with its switch.
-    let top = y;
-    y += 10.0;
-    let h = title(&mut b, y, "自动划词")?;
-    let (_, line) = b.text(
-        Zone::Body,
-        "选中单词后自动弹出卡片",
-        text_x,
-        y + h + 2.0,
-        240.0,
-        style(13.0, false, Ink::Muted),
-    )?;
-    let middle = y + (h + 2.0 + line) / 2.0;
-    let track = rect(right - 40.0, middle - 11.0, 40.0, 22.0);
-    let on = settings.enabled;
-    b.shape(
-        Zone::Body,
-        track,
-        11.0,
-        if on { Fill::Accent } else { Fill::Row },
-    );
-    let knob_x = if on {
-        track.right - 19.0
-    } else {
-        track.left + 3.0
-    };
-    b.shape(
-        Zone::Body,
-        rect(knob_x, middle - 8.0, 16.0, 16.0),
-        8.0,
-        if on { Fill::OnAccent } else { Fill::Muted },
-    );
-    y += h + 2.0 + line + 10.0;
-    finish_row(&mut b, 0, top, y, SettingsChange::ToggleAuto);
-    y += 2.0;
-
-    // The lookup shortcut: a key chip that records a new one.
-    let top = y;
-    y += 10.0;
-    let h = title(&mut b, y, "查词快捷键")?;
-    let hint = if view.recording {
-        "按下新的组合键，Esc 取消，Backspace 停用"
-    } else if settings.lookup_hotkey.is_empty() {
-        "已停用，按 Enter 重新设置"
-    } else {
-        "任何地方按下即可查词"
-    };
-    let (_, line) = b.text(
-        Zone::Body,
-        hint,
-        text_x,
-        y + h + 2.0,
-        right - 130.0 - text_x,
-        style(13.0, false, Ink::Muted),
-    )?;
-    let chip = if view.recording {
-        "按下组合键…".to_owned()
-    } else if settings.lookup_hotkey.is_empty() {
-        "未设置".to_owned()
-    } else {
-        settings.lookup_hotkey.replace('+', " + ")
-    };
-    let ink = if view.recording {
-        Ink::Accent
-    } else {
-        Ink::Strong
-    };
-    let pieces = b.frame.pieces.len();
-    let (w, ch) = b.text(Zone::Body, &chip, 0.0, 0.0, 200.0, style(13.0, false, ink))?;
-    let chip_rect = rect(
-        right - w - 20.0,
-        y + (h + 2.0 + line) / 2.0 - (ch + 12.0) / 2.0,
-        w + 20.0,
-        ch + 12.0,
-    );
-    b.frame.pieces[pieces].x = chip_rect.left + 10.0;
-    b.frame.pieces[pieces].y = chip_rect.top + 6.0;
-    b.shape(Zone::Body, chip_rect, 8.0, Fill::Row);
-    y += h + 2.0 + line;
-    if let Some(notice) = &view.notice {
-        let (_, nh) = b.text(
-            Zone::Body,
-            notice,
-            text_x,
-            y + 6.0,
-            right - text_x,
-            style(13.0, false, Ink::Warn),
-        )?;
-        y += nh + 6.0;
-    }
-    y += 10.0;
-    finish_row(&mut b, 1, top, y, SettingsChange::Record);
-    y += 2.0;
-
-    y += 8.0;
-
-    let (_, h) = b.text(
-        Zone::Body,
-        &format!(
-            "WordSide {} · 词条来自 Cambridge Dictionary",
-            env!("CARGO_PKG_VERSION")
-        ),
-        PAD,
-        y,
-        WIDTH - PAD * 2.0,
-        style(12.5, false, Ink::Muted),
-    )?;
-    y += h + 4.0;
-    let (w, h) = b.text(
-        Zone::Body,
-        "第三方许可",
-        PAD,
-        y,
-        200.0,
-        style(12.5, false, Ink::Accent),
-    )?;
-    b.hit(
-        Zone::Body,
-        rect(PAD - 4.0, y - 3.0, w + 8.0, h + 6.0),
-        Action::Licenses,
-    );
-    y += h + 12.0;
-
-    b.frame.has_foot = true;
-    b.text(
-        Zone::Foot,
-        if view.recording {
-            "Esc 取消 · Backspace 停用快捷键"
-        } else {
-            "↑↓ 选择 · Enter 修改 · Esc 返回"
-        },
-        PAD,
-        10.0,
-        WIDTH - PAD * 2.0,
-        style(12.5, false, Ink::Muted),
-    )?;
-    b.frame.head_h = INPUT_H;
-    b.frame.body_h = y;
-    Ok(b.frame)
-}
-
 /// What the head shows: the word, or what the user is typing in its place.
 pub struct Head<'a> {
     /// Typing replaces the word; Some("") shows only the caret.
@@ -1628,7 +1430,6 @@ pub fn paint(p: Paint) -> Result<()> {
         let muted = brush(theme.muted, 1.0)?;
         let accent = brush(theme.accent, 1.0)?;
         let on_accent = brush(theme.on_accent, 1.0)?;
-        let warn = brush(theme.warn, 1.0)?;
         let row = brush(theme.row.0, theme.row.1)?;
         let tint = brush(theme.accent, 0.14)?;
         let line = brush(theme.line.0, theme.line.1)?;
@@ -1644,14 +1445,11 @@ pub fn paint(p: Paint) -> Result<()> {
             Ink::Muted => &muted,
             Ink::Accent => &accent,
             Ink::OnAccent => &on_accent,
-            Ink::Warn => &warn,
         };
         let fill_of = |value: Fill| match value {
             Fill::Row => &row,
             Fill::Accent => &accent,
             Fill::Tint => &tint,
-            Fill::Muted => &muted,
-            Fill::OnAccent => &on_accent,
         };
 
         target.BeginDraw();

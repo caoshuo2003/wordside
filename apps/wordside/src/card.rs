@@ -458,66 +458,6 @@ pub fn sense_text(definition: &Definition) -> String {
     .join("\r\n")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SettingsKey {
-    Up,
-    Down,
-    Left,
-    Right,
-    Enter,
-    Escape,
-}
-
-/// What a key or click on the settings page asks the app to do.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SettingsChange {
-    Nothing,
-    Close,
-    ToggleAuto,
-    Record,
-    StopRecording,
-}
-
-/// The settings page: auto lookup and the lookup shortcut, one per row. The appearance
-/// follows what is behind the card (PRD 2.4 “外观”), so it has no row.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SettingsView {
-    pub row: usize,
-    /// Waiting for the user to press a new shortcut.
-    pub recording: bool,
-    /// Why the last change didn't take, shown under the shortcut row.
-    pub notice: Option<String>,
-}
-
-impl SettingsView {
-    pub const ROWS: usize = 2;
-
-    pub fn key(&mut self, key: SettingsKey) -> SettingsChange {
-        if self.recording {
-            return match key {
-                SettingsKey::Escape => SettingsChange::StopRecording,
-                _ => SettingsChange::Nothing,
-            };
-        }
-        match key {
-            SettingsKey::Up => {
-                self.row = self.row.saturating_sub(1);
-                SettingsChange::Nothing
-            }
-            SettingsKey::Down => {
-                self.row = (self.row + 1).min(Self::ROWS - 1);
-                SettingsChange::Nothing
-            }
-            SettingsKey::Escape => SettingsChange::Close,
-            SettingsKey::Enter => match self.row {
-                0 => SettingsChange::ToggleAuto,
-                _ => SettingsChange::Record,
-            },
-            SettingsKey::Left | SettingsKey::Right => SettingsChange::Nothing,
-        }
-    }
-}
-
 /// The shortcut text for a key pressed while recording, for `shortcut::parse` to judge.
 /// None while only modifiers are down, so the user can keep building the combination.
 pub fn pressed_combo(ctrl: bool, alt: bool, shift: bool, key: u16) -> Option<String> {
@@ -1044,53 +984,6 @@ mod tests {
         assert_eq!(sense_text(senses[0]), "跑\r\nmeaning");
         assert_eq!(sense_text(senses[1]), "经营");
         assert_eq!(sense_text(senses[2]), "meaning");
-    }
-
-    #[test]
-    fn the_settings_page_moves_by_row_and_each_row_has_its_change() {
-        let mut page = SettingsView::default();
-        assert_eq!(page.key(SettingsKey::Up), SettingsChange::Nothing);
-        assert_eq!(page.row, 0);
-        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::ToggleAuto);
-        page.key(SettingsKey::Down);
-        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::Record);
-        page.key(SettingsKey::Down);
-        assert_eq!(page.row, 1, "the last row stays selected");
-        assert_eq!(page.key(SettingsKey::Escape), SettingsChange::Close);
-    }
-
-    // Catches: an appearance row left behind on the page (PRD 2.4 “外观”: the card follows
-    // what is behind it), reachable by Down or changed by Left and Right.
-    #[test]
-    fn the_settings_page_has_no_appearance_row() {
-        let mut page = SettingsView {
-            row: 1,
-            ..Default::default()
-        };
-        assert_eq!(page.key(SettingsKey::Down), SettingsChange::Nothing);
-        assert_eq!(page.row, 1, "the shortcut is the last row");
-        assert_eq!(page.key(SettingsKey::Right), SettingsChange::Nothing);
-        assert_eq!(page.key(SettingsKey::Left), SettingsChange::Nothing);
-        assert_eq!(page.key(SettingsKey::Enter), SettingsChange::Record);
-    }
-
-    #[test]
-    fn while_recording_only_escape_does_anything() {
-        let mut page = SettingsView {
-            row: 1,
-            recording: true,
-            notice: None,
-        };
-        for key in [
-            SettingsKey::Up,
-            SettingsKey::Down,
-            SettingsKey::Enter,
-            SettingsKey::Left,
-        ] {
-            assert_eq!(page.key(key), SettingsChange::Nothing);
-        }
-        assert_eq!(page.row, 1);
-        assert_eq!(page.key(SettingsKey::Escape), SettingsChange::StopRecording);
     }
 
     #[test]

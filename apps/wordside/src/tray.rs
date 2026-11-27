@@ -1,28 +1,28 @@
 //! The notification-area icon and its menu. The glyph is drawn by `icon` at the size the
-//! tray asks for, white on a dark taskbar and near-black on a light one.
-use crate::menu::{cursor, popup, Item};
+//! tray asks for, white on a dark taskbar and near-black on a light one. Since 0.4.0 a click
+//! (or Enter on the icon) opens the settings page and the menu only quits (2026-11-27).
+use crate::menu::{popup, Item};
 use windows::{
     core::w,
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, POINT},
         UI::{
             Shell::{
-                Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
-                NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
+                Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+                NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW,
+                NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4, NOTIFY_ICON_MESSAGE,
             },
             WindowsAndMessaging::*,
         },
     },
 };
 
-/// The tray reports clicks with this message; `lparam` carries the mouse message.
+/// The tray reports clicks with this message; with version 4 the event is in the low word
+/// of `lparam` and the icon's place in `wparam`.
 pub const WM_TRAY: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
-    ToggleAuto,
-    Lookup,
-    Settings,
     Quit,
 }
 
@@ -36,6 +36,9 @@ pub struct Status<'a> {
 
 /// Arrives in `lparam` of `WM_TRAY` when the user clicks a notification from `warn`.
 pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+/// A click on the icon, and Enter or Space on it after Win+B (version 4 only).
+pub const NIN_SELECT: u32 = WM_USER;
+pub const NIN_KEYSELECT: u32 = WM_USER + 1;
 
 fn tooltip(status: Status) -> String {
     let auto = if status.enabled {
@@ -62,7 +65,8 @@ fn data(hwnd: HWND, status: Status) -> NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        // Version 4 hides the plain tooltip unless asked for.
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: WM_TRAY,
         ..Default::default()
     };
@@ -86,9 +90,21 @@ fn notify(message: NOTIFY_ICON_MESSAGE, hwnd: HWND, status: Status) -> bool {
     done
 }
 
-/// Also called when Explorer restarts, which drops every icon.
+/// Also called when Explorer restarts, which drops every icon. Asks for version 4, without
+/// which Enter on the icon arrives as a right click and opens the menu.
 pub fn add(hwnd: HWND, status: Status) -> bool {
-    notify(NIM_ADD, hwnd, status)
+    let added = notify(NIM_ADD, hwnd, status);
+    let mut data = data(hwnd, status);
+    data.Anonymous = NOTIFYICONDATAW_0 {
+        uVersion: NOTIFYICON_VERSION_4,
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+        if !data.hIcon.is_invalid() {
+            let _ = DestroyIcon(data.hIcon);
+        }
+    }
+    added
 }
 
 /// Also redraws the glyph, so a taskbar that turned light or dark gets the right color.
@@ -127,33 +143,11 @@ pub fn taskbar_created() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
 
-/// Shows the menu at the mouse and returns the chosen command.
-pub fn menu(hwnd: HWND, enabled: bool, hotkey: &str) -> Option<Command> {
-    let lookup = if hotkey.is_empty() {
-        "查词".to_owned()
-    } else {
-        format!("查词\t{hotkey}")
-    };
-    let items = [
-        Item::Command {
-            label: "自动划词",
-            checked: enabled,
-        },
-        Item::Separator,
-        Item::command(&lookup),
-        Item::command("设置"),
-        Item::Separator,
-        Item::command("退出"),
-    ];
-    let commands = [
-        Some(Command::ToggleAuto),
-        None,
-        Some(Command::Lookup),
-        Some(Command::Settings),
-        None,
-        Some(Command::Quit),
-    ];
-    popup(hwnd, &items, cursor()).and_then(|index| commands[index])
+/// Shows the menu at `at` (the icon, or where the right button went up) and returns the
+/// chosen command. Only 退出 is left (2026-11-27).
+pub fn menu(hwnd: HWND, at: POINT) -> Option<Command> {
+    let items = [Item::command("退出")];
+    popup(hwnd, &items, at).map(|_| Command::Quit)
 }
 
 #[cfg(test)]
