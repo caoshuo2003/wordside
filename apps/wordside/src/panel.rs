@@ -86,7 +86,7 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Copy)]
-enum Curve {
+pub(crate) enum Curve {
     /// CSS ease-out: cubic-bezier(0, 0, .58, 1).
     EaseOut,
     /// The switch: cubic-bezier(.25, .8, .25, 1).
@@ -122,7 +122,7 @@ impl Curve {
 }
 
 #[derive(Clone, Copy)]
-struct Tween {
+pub(crate) struct Tween {
     from: f32,
     to: f32,
     start: Instant,
@@ -131,7 +131,7 @@ struct Tween {
 }
 
 impl Tween {
-    fn at(value: f32, secs: f32, curve: Curve) -> Self {
+    pub(crate) fn at(value: f32, secs: f32, curve: Curve) -> Self {
         Self {
             from: value,
             to: value,
@@ -145,11 +145,11 @@ impl Tween {
         now.saturating_duration_since(self.start).as_secs_f32() / self.secs
     }
 
-    fn value(&self, now: Instant) -> f32 {
+    pub(crate) fn value(&self, now: Instant) -> f32 {
         self.from + (self.to - self.from) * self.curve.ease(self.progress(now))
     }
 
-    fn go(&mut self, to: f32, now: Instant) {
+    pub(crate) fn go(&mut self, to: f32, now: Instant) {
         if to != self.to {
             self.from = self.value(now);
             self.to = to;
@@ -157,12 +157,12 @@ impl Tween {
         }
     }
 
-    fn jump(&mut self, to: f32) {
+    pub(crate) fn jump(&mut self, to: f32) {
         self.from = to;
         self.to = to;
     }
 
-    fn moving(&self, now: Instant) -> bool {
+    pub(crate) fn moving(&self, now: Instant) -> bool {
         self.from != self.to && self.progress(now) < 1.0
     }
 }

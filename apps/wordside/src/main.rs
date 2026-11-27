@@ -10,6 +10,7 @@ mod cli;
 mod dictionary;
 mod dismiss_guard;
 mod dismissal;
+mod dot;
 mod entry;
 mod icon;
 mod lookup;

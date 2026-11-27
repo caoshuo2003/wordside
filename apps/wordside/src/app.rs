@@ -4,7 +4,7 @@ use crate::{
     backdrop::{self, Backdrop, Rgb},
     capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
     card::{allowed_link, sense_text, Content, EntryView, FailureView, Sound, Verify},
-    dictionary, dismiss_guard,
+    dictionary, dismiss_guard, dot,
     entry::{read_api_entry, Entry, LookupError},
     menu,
     motion::{Fade, Resize, Scene, RESIZE_TIME},
@@ -167,6 +167,8 @@ struct App {
     choice: Appearance,
     /// `--light` or `--dark` was given: the setting is saved but doesn't apply.
     forced: bool,
+    /// With automatic lookup off, the word read and where, while its dot shows (A1).
+    dot: Option<(String, Anchor)>,
     dark: bool,
     glass: bool,
     serial: u64,
@@ -1463,6 +1465,7 @@ impl App {
         let mut next = self.settings.clone();
         next.enabled = !next.enabled;
         if self.save(next) {
+            self.forget_dot();
             if let Some(bridge) = &self.bridge {
                 bridge
                     .enabled
@@ -1751,17 +1754,45 @@ impl App {
     }
 }
 
+impl App {
+    fn forget_dot(&mut self) {
+        if self.dot.take().is_some() {
+            dot::hide();
+        }
+    }
+
+    /// The dot was hovered or pressed: the card opens for its word, as if read with
+    /// automatic lookup on (a pinned card takes the new word).
+    fn open_dot(&mut self) {
+        if let Some((word, anchor)) = self.dot.take() {
+            self.query = word;
+            self.typing = None;
+            self.look_up(false, true);
+            self.show_near(anchor);
+        }
+    }
+}
+
 /// What the capture thread asks of the card, run on the window's thread.
 impl Card for App {
     /// As 0.2.0: an unpinned card makes way for the new capture. The capture itself is not
     /// retired, so this must not touch the epoch.
     fn capture_started(&mut self, _manual: bool) {
+        // Another selection, or the shortcut: the dot of the last word goes.
+        self.forget_dot();
         if !self.pinned && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             self.put_away();
         }
     }
 
-    fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, _manual: bool) {
+    fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, manual: bool) {
+        // Automatic lookup off (先读, A1): the word waits behind the dot.
+        if !manual && !self.settings.enabled {
+            dot::show(anchor.word, anchor.point, self.choice);
+            self.dot = Some((word.to_owned(), anchor));
+            return;
+        }
+        self.forget_dot();
         self.query = word.to_owned();
         self.typing = None;
         self.look_up(false, true);
@@ -1769,6 +1800,10 @@ impl Card for App {
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
+        // With automatic lookup off, only words get a dot; nothing read shows nothing.
+        if !manual && !self.settings.enabled {
+            return;
+        }
         self.query.clear();
         // Nothing was read, so the word's place is ready for typing one.
         self.typing = Some(String::new());
@@ -2271,6 +2306,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
+            dot::WM_DOT => {
+                update_and_fit(|app| app.open_dot());
+                LRESULT(0)
+            }
             dismiss_guard::WM_GUARD => {
                 with_app(|app| {
                     if !app.pinned && IsWindowVisible(app.hwnd).as_bool() {
@@ -2482,6 +2521,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                dot::destroy();
                 panel::destroy();
                 tray::remove(hwnd);
                 PostQuitMessage(0);
@@ -2572,9 +2612,15 @@ pub fn run() -> Result<()> {
         return crate::icon::export(std::path::Path::new(&path));
     }
     // Development runs show saved data and may sit beside the real app.
-    let development = ["--payload", "--parse", "--first-paint", "--settings"]
-        .into_iter()
-        .any(flag);
+    let development = [
+        "--payload",
+        "--parse",
+        "--first-paint",
+        "--settings",
+        "--dot",
+    ]
+    .into_iter()
+    .any(flag);
     let launch = if development {
         Instance::Development
     } else {
@@ -2685,6 +2731,7 @@ pub fn run() -> Result<()> {
             pinned: false,
             choice,
             forced,
+            dot: None,
             dark: true,
             glass,
             serial: 0,
@@ -2718,6 +2765,7 @@ pub fn run() -> Result<()> {
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         panel::create()?;
+        dot::create(hwnd)?;
         with_app(|app| {
             tray::add(app.hwnd, app.tray_status());
             // The capture thread registers the shortcut; look a moment later.
@@ -2725,7 +2773,24 @@ pub fn run() -> Result<()> {
         });
         // A normal start waits in the tray; the shortcut, the tray or another launch shows
         // the card. Development runs show their data right away.
-        if flag("--settings") {
+        if flag("--dot") {
+            // `--dot` (development): the dot after a word ending 450 × 350 px in from the
+            // screen's bottom-right corner, as a selection shows it with automatic lookup off.
+            // It opens nothing.
+            let at = POINT {
+                x: GetSystemMetrics(SM_CXSCREEN) - 450,
+                y: GetSystemMetrics(SM_CYSCREEN) - 350,
+            };
+            let word = capture::ScreenRect {
+                left: at.x - 80,
+                top: at.y - 20,
+                right: at.x,
+                bottom: at.y,
+            };
+            let mut choice = Appearance::Auto;
+            with_app(|app| choice = app.choice);
+            dot::show(Some(word), (at.x, at.y), choice);
+        } else if flag("--settings") {
             // `--settings` (development): the settings page, as a tray click opens it.
             if let Some(snap) = app_snapshot() {
                 panel::open(snap, flag("--recording"), menu::cursor());
