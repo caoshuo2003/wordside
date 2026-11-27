@@ -110,7 +110,8 @@ pub type Job = Box<dyn FnOnce(&mut dyn Card) + Send>;
 
 /// State the capture thread and the window share, and the way to reach the window.
 pub struct Bridge {
-    /// Automatic lookup on select.
+    /// Automatic lookup on select. Selections are read either way (the dot, A1); this
+    /// only slows idle polling, and the card decides between itself and the dot.
     pub enabled: AtomicBool,
     pub pinned: AtomicBool,
     /// Moves on whenever what the card shows no longer belongs to a capture in flight:

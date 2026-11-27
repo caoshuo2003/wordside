@@ -161,9 +161,6 @@ fn show(
             }) {
                 return true;
             }
-            if !manual && !state.enabled.load(Ordering::SeqCst) {
-                return true;
-            }
             if !publication_ready(release.as_ref()) || !sampled_released() {
                 return false;
             }
@@ -788,7 +785,9 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
         unsafe {
             GetCursorPos(&mut point);
         }
-        let enabled = state.enabled.load(Ordering::SeqCst);
+        // 0.4.0 A1 (先读): selections are read whether or not automatic lookup is on; with
+        // it off the card shows the dot instead. Only the idle polling above follows it.
+        let enabled = true;
         let pinned = state.pinned.load(Ordering::SeqCst);
         let now = Instant::now();
         let input_stamp = release_stamp(observer.as_ref());
@@ -862,7 +861,7 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             candidate = None;
         }
         // Preserve the old automatic path if system hook registration failed. A
-        // sampled history is never trusted for OFF/manual clipboard compatibility.
+        // sampled history is never trusted for manual clipboard compatibility.
         if observer.is_none() && enabled && !awaiting.as_ref().is_some_and(|v| v.manual) {
             let event = |kind| Event {
                 kind,
