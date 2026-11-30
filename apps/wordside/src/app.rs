@@ -1798,7 +1798,20 @@ impl App {
         self.fit();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            // Back on top of the topmost windows, as hover lookup's windows, the dot and the
+            // settings page come up: one shown since the card was made (the Snipping Tool's,
+            // 12-01) would otherwise cover it, and a click on a word showed nothing.
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
+        note_timing(|| format!("card: shown, on top {}", self.on_top()));
         // The word came from the window in front, which keeps the focus.
         let source = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
         let mut process = 0;
@@ -1808,6 +1821,44 @@ impl App {
         self.guard = (!self.pinned && !hover_view::active())
             .then(|| dismiss_guard::start(self.hwnd, source))
             .flatten();
+    }
+
+    /// For the timing log: no other program's window, shown and not cloaked, lies above the
+    /// card and over it.
+    fn on_top(&self) -> bool {
+        unsafe {
+            let mut card = RECT::default();
+            if GetWindowRect(self.hwnd, &mut card).is_err() {
+                return true;
+            }
+            let mut above = GetWindow(self.hwnd, GW_HWNDPREV);
+            while let Ok(window) = above {
+                if window.is_invalid() {
+                    break;
+                }
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    window,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    size_of::<u32>() as u32,
+                );
+                let mut rect = RECT::default();
+                let mut over = RECT::default();
+                if process != std::process::id()
+                    && IsWindowVisible(window).as_bool()
+                    && cloaked == 0
+                    && GetWindowRect(window, &mut rect).is_ok()
+                    && IntersectRect(&mut over, &rect, &card).as_bool()
+                {
+                    return false;
+                }
+                above = GetWindow(window, GW_HWNDPREV);
+            }
+            true
+        }
     }
 
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
@@ -1957,6 +2008,20 @@ impl Card for App {
         }
         // Automatic lookup off (先读, A1): the word waits behind the dot.
         if !manual && !self.settings.enabled {
+            // Where the dot's place came from: the word's rectangle, or only the release.
+            note_timing(|| {
+                match anchor.word {
+                Some(r) => format!(
+                    "dot: word {}x{} px, release {} from its left, {} from its right, {} below its top",
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    anchor.point.0 - r.left,
+                    r.right - anchor.point.0,
+                    anchor.point.1 - r.top
+                ),
+                None => "dot: no word place, by the release".to_string(),
+            }
+            });
             dot::show(anchor.word, anchor.point, self.choice);
             self.dot = Some((word.to_owned(), anchor));
             return;
