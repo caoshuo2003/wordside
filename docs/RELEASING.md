@@ -9,7 +9,7 @@
 1. 改 `apps/wordside/Cargo.toml` 与 `Cargo.lock` 中 `wordside` 的版本（exe 文件属性里的版本由 `build.rs` 从这里取）。
 2. CHANGELOG 的“未发布”改成 `<版本> — <日期>`，新增 `docs/releases/v<版本>.md`，使用指南和常见问题里的下载链接、文件名改成新版本。
 
-修复用 0.3.x，新功能用 0.4.0；只改文档不改应用版本。独立 Cambridge 模块有自己的版本，不跟随应用改号。
+修复用 0.4.x，新功能用 0.5.0；只改文档不改应用版本。独立 Cambridge 模块有自己的版本，不跟随应用改号。
 
 ## 2 · 构建
 
