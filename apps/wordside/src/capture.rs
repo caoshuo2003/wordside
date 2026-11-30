@@ -103,6 +103,9 @@ pub trait Card {
     fn dismiss(&mut self);
     /// The input hooks could not be installed; manual lookup still works.
     fn capture_unavailable(&mut self);
+    /// The lookup shortcut went down (`pressed`: when the capture thread saw it), heard
+    /// before the capture it starts waits for the keys to come up. Hover lookup starts here.
+    fn shortcut_pressed(&mut self, pressed: std::time::Instant);
 }
 
 /// A job for the window's thread.

@@ -819,6 +819,12 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             candidate = None;
         }
         let shortcuts = manual_presses(observer.is_some(), binding, &inputs, &registered);
+        // When the hook saw the shortcut (registered presses: now).
+        let seen_at = inputs
+            .iter()
+            .rev()
+            .find(|event| event.shortcut.is_some())
+            .map(|event| event.at);
         let outside_press = inputs.iter().any(|event| {
             event.kind == Kind::Down
                 && !inside(
@@ -1037,6 +1043,12 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             }
         }
         for event in shortcuts {
+            // The app hears of each press at once, before the wait for the keys to come up,
+            // so hover lookup's ring waits on no capture. What follows is unchanged.
+            let pressed = seen_at.unwrap_or_else(Instant::now);
+            (bridge.post)(Box::new(move |card: &mut dyn Card| {
+                card.shortcut_pressed(pressed)
+            }));
             // Each captured physical key-down is a new request. Typematic is
             // already filtered by the hook; no same-window request dedup here.
             serial = serial.wrapping_add(1);
