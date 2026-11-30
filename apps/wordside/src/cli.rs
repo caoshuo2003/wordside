@@ -41,6 +41,10 @@ pub fn run() -> bool {
             attach_console();
             probe(rest);
         }
+        "--wordside-ocr-probe" => {
+            attach_console();
+            crate::ocr::probe(rest);
+        }
         _ => return false,
     }
     true

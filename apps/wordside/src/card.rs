@@ -483,6 +483,15 @@ pub fn pressed_combo(ctrl: bool, alt: bool, shift: bool, key: u16) -> Option<Str
 }
 
 /// The only outside links the app opens: Cambridge pages over HTTPS.
+/// The one Windows Settings page WordSide opens: 语言和区域, where English OCR is added,
+/// for hover lookup without it (maintainer, 2026-11-28).
+pub const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
+
+/// Only `LANGUAGE_SETTINGS`, exactly; no other Settings page.
+pub fn allowed_settings(url: &str) -> bool {
+    url == LANGUAGE_SETTINGS
+}
+
 pub fn allowed_link(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https" && url.host_str() == Some("dictionary.cambridge.org")
@@ -494,6 +503,25 @@ mod tests {
     use super::*;
     use crate::entry::read_api_entry;
     use serde_json::json;
+
+    // Catches: the Settings exception reaching other Settings pages, or the entry's links
+    // (allowed_link) reaching Settings at all.
+    #[test]
+    fn only_the_language_settings_page_opens() {
+        assert!(allowed_settings("ms-settings:regionlanguage"));
+        for other in [
+            "ms-settings:",
+            "ms-settings:privacy",
+            "ms-settings:regionlanguage-adddisplaylanguage",
+            "ms-settings:regionlanguage?x=1",
+            "MS-SETTINGS:regionlanguage",
+            " ms-settings:regionlanguage",
+            "https://dictionary.cambridge.org/",
+        ] {
+            assert!(!allowed_settings(other), "{other}");
+        }
+        assert!(!allowed_link(LANGUAGE_SETTINGS));
+    }
 
     fn definition(pos: &str, translation: &str) -> serde_json::Value {
         json!({"pos":pos,"text":"meaning","translation":translation,"example":[]})

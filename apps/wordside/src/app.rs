@@ -3,12 +3,15 @@ use crate::{
     audio::{self, Speaker},
     backdrop::{self, Backdrop, Rgb},
     capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
-    card::{allowed_link, sense_text, Content, EntryView, FailureView, Sound, Verify},
+    card::{
+        allowed_link, allowed_settings, sense_text, Content, EntryView, FailureView, Sound, Verify,
+        LANGUAGE_SETTINGS,
+    },
     dictionary, dismiss_guard, dot,
     entry::{read_api_entry, Entry, LookupError},
-    menu,
+    hover, hover_view, menu,
     motion::{Fade, Resize, Scene, RESIZE_TIME},
-    panel, placement,
+    ocr, panel, placement,
     render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
     service::Service,
@@ -62,6 +65,45 @@ use windows::{
     },
 };
 
+/// Whether Windows has English OCR, asked once at start (off the window's thread) so the
+/// shortcut's press never waits on it; asked again when the typing card would say it is
+/// missing (round 2).
+static OCR_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ms(from: Instant, to: Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * 1000.0
+}
+
+/// With `WORDSIDE_HOVER_TIMING` set, appends a line to `hover-timing.log` beside the exe: how
+/// long from the hook seeing the shortcut to the app hearing it and on to the pointer drawn, or
+/// to a selection's card. Times only, never a word (round 2 handoff, “速度”). Hover lookup
+/// also notes what each reading found (counts and yes/no, never the text).
+pub(crate) fn note_timing(line: impl FnOnce() -> String) {
+    if std::env::var_os("WORDSIDE_HOVER_TIMING").is_none() {
+        return;
+    }
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("hover-timing.log")))
+    else {
+        return;
+    };
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 64 * 1024) {
+        return;
+    }
+    let line = line() + "\n";
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// The typing card's line when Windows has no English OCR (hover lookup, M6).
+const OCR_HINT: &str = "没有英文文字识别，点这里添加。";
 const WM_RESULT: u32 = WM_APP + 1;
 /// A pronunciation finished downloading.
 const WM_CLIP: u32 = WM_APP + 2;
@@ -169,6 +211,14 @@ struct App {
     forced: bool,
     /// With automatic lookup off, the word read and where, while its dot shows (A1).
     dot: Option<(String, Anchor)>,
+    /// The typing card from the shortcut says English OCR is missing (hover lookup, M6).
+    ocr_hint: bool,
+    /// The shortcut's press and the capture it starts (round 2: hover lookup at the press).
+    shortcut: hover::Shortcut,
+    /// What hover lookup's last card asked for, so Retry asks the same (`hover::queries`).
+    hover_words: Option<Vec<String>>,
+    /// When the hook saw the last press (for `WORDSIDE_HOVER_TIMING`).
+    pressed_at: Option<Instant>,
     dark: bool,
     glass: bool,
     serial: u64,
@@ -574,6 +624,7 @@ impl App {
             render::Head {
                 typing: self.typing.as_deref(),
                 query: &self.query,
+                hint: self.ocr_hint.then_some(OCR_HINT),
             },
         );
         if let Ok(frame) = frame {
@@ -707,6 +758,7 @@ impl App {
         let head = || render::Head {
             typing: self.typing.as_deref(),
             query: &self.query,
+            hint: self.ocr_hint.then_some(OCR_HINT),
         };
         (0..view.groups.len())
             .filter_map(|tab| {
@@ -1005,6 +1057,15 @@ impl App {
     }
 
     fn submit(&mut self, refresh: bool) {
+        // A word hover lookup read (`macOS/Windows`, `e.g.`) is asked for again as it is.
+        if self
+            .hover_words
+            .as_ref()
+            .is_some_and(|words| words.contains(&self.query))
+        {
+            self.fetch(refresh, vec![self.query.clone()]);
+            return;
+        }
         self.look_up(refresh, false);
     }
 
@@ -1012,10 +1073,25 @@ impl App {
     /// neighbours; if the dictionary lacks it, its fallbacks are tried. Typed words are
     /// looked up as typed.
     fn look_up(&mut self, refresh: bool, selected: bool) {
+        self.ocr_hint = false;
+        self.hover_words = None;
         let Some(word) = selected_word(&self.query) else {
             // What was typed stays in place to be corrected.
             self.typing = Some(self.query.clone());
             self.show_failure(FailureView::invalid_input());
+            return;
+        };
+        let mut words = vec![word.clone()];
+        if selected {
+            words.extend(fallback_words(&word));
+        }
+        self.fetch(refresh, words);
+    }
+
+    /// Asks the dictionary for `words` in turn; the card shows the first it has.
+    fn fetch(&mut self, refresh: bool, words: Vec<String>) {
+        self.ocr_hint = false;
+        let Some(word) = words.first().cloned() else {
             return;
         };
         if let Some(task) = self.task.take() {
@@ -1034,10 +1110,6 @@ impl App {
         let (runtime, service) = runtime();
         let service = service.clone();
         let hwnd = self.hwnd.0 as isize;
-        let mut words = vec![word.clone()];
-        if selected {
-            words.extend(fallback_words(&word));
-        }
         self.task = Some(runtime.spawn(async move {
             let (word, result) = service.lookup_selection(words, refresh).await;
             *ANSWER.lock().unwrap() = Some((serial, word, result));
@@ -1241,6 +1313,21 @@ impl App {
                     failure.verify = Verify::Waiting;
                 }
                 verify::dispatch(verify::Event::Verify);
+            }
+            Action::AddLanguage => {
+                if allowed_settings(LANGUAGE_SETTINGS) {
+                    unsafe {
+                        ShellExecuteW(
+                            None,
+                            w!("open"),
+                            &HSTRING::from(LANGUAGE_SETTINGS),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+                self.hide();
             }
             Action::Open(url) => {
                 if allowed_link(&url) {
@@ -1718,7 +1805,7 @@ impl App {
         unsafe { GetWindowThreadProcessId(source, Some(&mut process)) };
         let source = (process != 0 && process != std::process::id()).then_some(source);
         self.guard = None;
-        self.guard = (!self.pinned)
+        self.guard = (!self.pinned && !hover_view::active())
             .then(|| dismiss_guard::start(self.hwnd, source))
             .flatten();
     }
@@ -1726,6 +1813,8 @@ impl App {
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
     fn put_away(&mut self) {
         self.guard = None;
+        self.ocr_hint = false;
+        hover_view::card(false);
         self.floor = None;
         self.stop_sound();
         // A hidden card plays nothing, so its audio stream closes now.
@@ -1755,6 +1844,75 @@ impl App {
 }
 
 impl App {
+    /// The typing card at the pointer (right 14, down 22, as a card without a word's place),
+    /// taking the keyboard, starting with `typed`.
+    fn type_at(&mut self, typed: String) {
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        self.query.clear();
+        self.content = Content::Empty;
+        self.typing = Some(typed);
+        self.show_near(Anchor::new((at.x, at.y), None));
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        hover_view::card(true);
+    }
+
+    /// The shortcut's own key (without its modifiers), left alone while still down.
+    fn held_key(&self) -> Option<u32> {
+        shortcut::parse(&self.settings.lookup_hotkey)
+            .ok()
+            .flatten()
+            .map(|hotkey| hotkey.key)
+    }
+
+    /// What hover lookup asked for.
+    fn hover_acts(&mut self) {
+        for act in hover_view::take() {
+            match act {
+                hover_view::Act::Open(found) => {
+                    // Hover lookup acted first: what the shortcut's capture brings goes.
+                    self.shortcut.void();
+                    let r = found.rect;
+                    self.forget_dot();
+                    // As hover lookup read it, never through the selection's rule again
+                    // (a bug since round 2: `macOS/Windows` said the input was invalid).
+                    let words = hover::queries(&found);
+                    self.query = found.text;
+                    self.typing = None;
+                    self.fetch(false, words.clone());
+                    self.hover_words = Some(words);
+                    let centre = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    self.show_near(Anchor {
+                        point: centre,
+                        word: Some(r),
+                        field: None,
+                    });
+                    hover_view::card(true);
+                }
+                hover_view::Act::CloseCard => {
+                    if !self.pinned && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                        self.hide();
+                    }
+                    // A pinned card stays, but hover lookup goes on as if it had gone.
+                    hover_view::card(false);
+                }
+                hover_view::Act::Type(letter) => {
+                    self.shortcut.void();
+                    self.ocr_hint = false;
+                    self.type_at(letter.to_string());
+                }
+                hover_view::Act::Exited => {
+                    self.shortcut.void();
+                    hover_view::exit();
+                }
+            }
+        }
+    }
+
     fn forget_dot(&mut self) {
         if self.dot.take().is_some() {
             dot::hide();
@@ -1777,15 +1935,26 @@ impl App {
 impl Card for App {
     /// As 0.2.0: an unpinned card makes way for the new capture. The capture itself is not
     /// retired, so this must not touch the epoch.
-    fn capture_started(&mut self, _manual: bool) {
+    fn capture_started(&mut self, manual: bool) {
         // Another selection, or the shortcut: the dot of the last word goes.
         self.forget_dot();
+        // Hover lookup already acted on this press (a card, typing), or it was the press
+        // that ended hover lookup: what the card shows stays.
+        if !self.shortcut.started(manual) {
+            return;
+        }
         if !self.pinned && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             self.put_away();
         }
     }
 
     fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, manual: bool) {
+        match self.shortcut.result(manual, None) {
+            hover::Answer::Drop | hover::Answer::Stay => return,
+            // A selection after all: the hover pointer fades and its card comes, as ever.
+            hover::Answer::ExitAndShow => hover_view::exit_fading(),
+            hover::Answer::Show => {}
+        }
         // Automatic lookup off (先读, A1): the word waits behind the dot.
         if !manual && !self.settings.enabled {
             dot::show(anchor.word, anchor.point, self.choice);
@@ -1797,24 +1966,72 @@ impl Card for App {
         self.typing = None;
         self.look_up(false, true);
         self.show_near(anchor);
+        if let Some(pressed) = self.pressed_at.take().filter(|_| manual) {
+            note_timing(|| format!("card: press->card {:.1} ms", ms(pressed, Instant::now())));
+        }
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
+        match self.shortcut.result(manual, Some(code)) {
+            // Nothing selected: hover lookup, going since the press, goes on.
+            hover::Answer::Drop | hover::Answer::Stay => return,
+            // A protected box or an error: out of hover lookup, and its notice.
+            hover::Answer::ExitAndShow => hover_view::exit_fading(),
+            hover::Answer::Show => {}
+        }
         // With automatic lookup off, only words get a dot; nothing read shows nothing.
         if !manual && !self.settings.enabled {
+            return;
+        }
+        // The shortcut with nothing to read, and no hover lookup at the press (no English
+        // OCR when last asked): ask again, since it may have been added since.
+        if manual && hover::enters(code) && !hover_view::active() {
+            self.forget_dot();
+            let ready = ocr::available();
+            OCR_READY.store(ready, Ordering::SeqCst);
+            if ready {
+                let card = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+                hover_view::enter(card, self.held_key());
+            } else {
+                // No English OCR: the typing card at the pointer, saying why.
+                self.ocr_hint = true;
+                self.type_at(String::new());
+            }
             return;
         }
         self.query.clear();
         // Nothing was read, so the word's place is ready for typing one.
         self.typing = Some(String::new());
-        // The shortcut with nothing selected opens the card for typing, like the tray does.
-        if manual && code == "no_selection" {
-            self.content = Content::Empty;
-            self.show();
-            return;
-        }
         self.show_failure(FailureView::capture(code));
         self.show_near(Anchor::new(point, None));
+    }
+
+    /// The shortcut went down (round 2): hover lookup starts now, before its capture has
+    /// read anything; pressed while hovering, hover lookup ends now.
+    fn shortcut_pressed(&mut self, pressed: Instant) {
+        let heard = Instant::now();
+        match self
+            .shortcut
+            .pressed(hover_view::active(), OCR_READY.load(Ordering::SeqCst))
+        {
+            hover::Press::Exit => hover_view::exit(),
+            hover::Press::Enter => {
+                self.forget_dot();
+                let card = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+                if let Some(drawn) = hover_view::enter(card, self.held_key()) {
+                    note_timing(|| {
+                        format!(
+                            "ring: press->app {:.1} ms, app->ring {:.1} ms, total {:.1} ms",
+                            ms(pressed, heard),
+                            ms(heard, drawn),
+                            ms(pressed, drawn)
+                        )
+                    });
+                }
+            }
+            hover::Press::Wait => {}
+        }
+        self.pressed_at = Some(pressed);
     }
 
     fn dismiss(&mut self) {
@@ -2306,6 +2523,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
+            hover_view::WM_HOVER => {
+                update_and_fit(|app| app.hover_acts());
+                invalidate(hwnd);
+                LRESULT(0)
+            }
+            // Locking, switching user or sleeping ends hover lookup.
+            0x02B1 /* WM_WTSSESSION_CHANGE */ if matches!(wparam.0, 2 | 4 | 7) => {
+                with_app(|app| app.shortcut.void());
+                hover_view::exit();
+                LRESULT(0)
+            }
+            0x0218 /* WM_POWERBROADCAST */ if wparam.0 == 4 /* PBT_APMSUSPEND */ => {
+                with_app(|app| app.shortcut.void());
+                hover_view::exit();
+                LRESULT(1)
+            }
             dot::WM_DOT => {
                 update_and_fit(|app| app.open_dot());
                 LRESULT(0)
@@ -2521,6 +2754,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                hover_view::destroy();
                 dot::destroy();
                 panel::destroy();
                 tray::remove(hwnd);
@@ -2618,6 +2852,7 @@ pub fn run() -> Result<()> {
         "--first-paint",
         "--settings",
         "--dot",
+        "--hover",
     ]
     .into_iter()
     .any(flag);
@@ -2629,6 +2864,19 @@ pub fn run() -> Result<()> {
     if let Instance::Again = launch {
         return Ok(());
     }
+    // A hover cut short (the process killed) leaves the system pointer blank: put the
+    // user's own back now, and on a panic, which aborts without running destructors.
+    hover_view::restore_cursors();
+    // Windows' OCR keeps objects that belong to the multithreaded apartment, which ends with
+    // the last thread in it; a later ask then used a gone object and crashed (2026-11-30,
+    // access violation in `--hover` after a thread that had asked had ended). The apartment
+    // now lasts as long as the process.
+    let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        hover_view::restore_cursors();
+        previous(info);
+    }));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
@@ -2732,6 +2980,10 @@ pub fn run() -> Result<()> {
             choice,
             forced,
             dot: None,
+            ocr_hint: false,
+            shortcut: hover::Shortcut::default(),
+            hover_words: None,
+            pressed_at: None,
             dark: true,
             glass,
             serial: 0,
@@ -2766,6 +3018,13 @@ pub fn run() -> Result<()> {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         panel::create()?;
         dot::create(hwnd)?;
+        hover_view::create(hwnd)?;
+        // Asked off the window's thread. Not in development runs, which never capture: there
+        // `--hover` reads on the window's thread at once, and the two first asks of Windows'
+        // OCR at the same moment were seen to block each other (2026-11-30).
+        // Asked once at start, off the window's thread (about 3 ms here).
+        std::thread::spawn(|| OCR_READY.store(ocr::available(), Ordering::SeqCst));
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, 0);
         with_app(|app| {
             tray::add(app.hwnd, app.tray_status());
             // The capture thread registers the shortcut; look a moment later.
@@ -2773,7 +3032,9 @@ pub fn run() -> Result<()> {
         });
         // A normal start waits in the tray; the shortcut, the tray or another launch shows
         // the card. Development runs show their data right away.
-        if flag("--dot") {
+        if flag("--hover") {
+            hover_view::demo();
+        } else if flag("--dot") {
             // `--dot` (development): the dot after a word ending 450 × 350 px in from the
             // screen's bottom-right corner, as a selection shows it with automatic lookup off.
             // It opens nothing.

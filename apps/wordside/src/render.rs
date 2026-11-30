@@ -195,6 +195,8 @@ pub enum Action {
     Verify,
     Open(String),
     Sound(usize),
+    /// The head's hint line: open Windows' language settings to add English OCR.
+    AddLanguage,
 }
 
 impl Action {
@@ -299,6 +301,8 @@ pub struct Frame {
     opening: Vec<f32>,
     /// Waiting for Cambridge: the placeholder bars pulse.
     pub loading: bool,
+    /// The head's hint line, a button: its piece, drawn in the strong ink under the mouse.
+    hint: Option<usize>,
     /// The tallest the card may be here: a card above the word, its top pinned, grows down
     /// only as far as the word's line; what doesn't fit scrolls.
     limit: Option<f32>,
@@ -851,6 +855,8 @@ pub struct Head<'a> {
     pub typing: Option<&'a str>,
     /// The word being looked up, shown while the entry loads.
     pub query: &'a str,
+    /// A line under the head that is one button (hover lookup without English OCR).
+    pub hint: Option<&'a str>,
 }
 
 pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<Frame> {
@@ -998,6 +1004,26 @@ pub fn build(dwrite: &IDWriteFactory, content: &Content, head: Head) -> Result<F
             b.strip(Strip::Tabs, from, row, spans, view.tab_scroll);
             y += tab_h;
         }
+    }
+    if let Some(hint) = head.hint {
+        // The card's hint line (13, line 18): one button, lit under the mouse.
+        y += 4.0;
+        let at = b.frame.pieces.len();
+        let (_, h) = b.text(
+            Zone::Head,
+            hint,
+            PAD,
+            y,
+            width,
+            style(13.0, false, Ink::Soft),
+        )?;
+        b.hit(
+            Zone::Head,
+            rect(PAD - 4.0, y - 2.0, width + 8.0, h + 4.0),
+            Action::AddLanguage,
+        );
+        b.frame.hint = Some(at);
+        y += h;
     }
     b.frame.head_h = y + HEAD_GAP;
 
@@ -1423,6 +1449,8 @@ pub fn paint(p: Paint) -> Result<()> {
     let px = dpi.1 / 96.0;
     let snap = |y: f32| (y * px).round() / px;
     let hovered = mouse.and_then(|(x, y)| frame.hovered(x, y, scroll));
+    let hint_lit = frame.hint.is_some()
+        && mouse.and_then(|(x, y)| frame.hit(x, y, scroll)) == Some(Action::AddLanguage);
     unsafe {
         let brush = |rgb: u32, a: f32| target.CreateSolidColorBrush(&color(rgb, a), None);
         let ink = brush(theme.ink, 1.0)?;
@@ -1481,11 +1509,11 @@ pub fn paint(p: Paint) -> Result<()> {
         let body_top = frame.head_h;
         let body_h = frame.visible_body();
         let foot_top = body_top + body_h;
-        let text_at = |piece: &Piece, y: f32, alpha: f32| {
+        let text_at = |piece: &Piece, y: f32, alpha: f32, ink: Ink| {
             if let Some(text) = text {
                 target.SetTextRenderingParams(if piece.han { &text.han } else { &text.latin });
             }
-            let brush = ink_of(piece.ink);
+            let brush = ink_of(ink);
             if alpha < 1.0 {
                 brush.SetOpacity(alpha);
             }
@@ -1536,12 +1564,19 @@ pub fn paint(p: Paint) -> Result<()> {
                     .FillRoundedRectangle(&rounded(moved(shape.rect, 0.0, dy), shape.radius), fill);
                 fill.SetOpacity(1.0);
             }
-            for piece in frame
+            for (index, piece) in frame
                 .pieces
                 .iter()
-                .filter(|p| p.zone == zone && p.row.is_none())
+                .enumerate()
+                .filter(|(_, p)| p.zone == zone && p.row.is_none())
             {
-                text_at(piece, piece.y + dy, 1.0);
+                let lit = hint_lit && frame.hint == Some(index);
+                text_at(
+                    piece,
+                    piece.y + dy,
+                    1.0,
+                    if lit { Ink::Strong } else { piece.ink },
+                );
             }
         };
 
@@ -1637,7 +1672,12 @@ pub fn paint(p: Paint) -> Result<()> {
                         if y > foot_top {
                             continue;
                         }
-                        text_at(piece, y, alpha * if piece.example { shown } else { 1.0 });
+                        text_at(
+                            piece,
+                            y,
+                            alpha * if piece.example { shown } else { 1.0 },
+                            piece.ink,
+                        );
                     }
                     target.PopAxisAlignedClip();
                 }
