@@ -615,8 +615,9 @@ pub fn merge(first: Vec<Word>, again: Vec<Word>, strip: ScreenRect) -> Vec<Word>
         .collect()
 }
 
-/// A word read again with `1` or `0` between two letters (one or several in a row) as `l`
-/// and `o`: `deve10per` → `developer`. `None` when there are none.
+/// A word with `1` or `0` between two letters (one or several in a row) as `l` and `o`:
+/// `deve10per` → `developer`. `None` when there are none. Round 5 used it for a word read
+/// again; since 12-01 for every word hover lookup reads.
 pub fn fix_digits(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = chars.clone();

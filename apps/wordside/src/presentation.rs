@@ -117,9 +117,10 @@ pub fn capture_notice(code: &str) -> Notice {
         "source_changed" => ("请重新选词", "回到原来的窗口，选中单词后再试。"),
         "invalid_selection" => ("请选中英文单词", "选择一个单词或简短短语，也可以直接输入。"),
         "copy_unavailable" => ("这里暂时无法取词", "重新选中后再试，或在上方直接输入。"),
+        // 12-01: say what is wrong and the way out (copy something small, then retry).
         "clipboard_unavailable" => (
-            "暂时无法保留剪贴板",
-            "当前内容保持不变，可以在上方直接输入。",
+            "剪贴板内容太大，取不到词",
+            "也可能正被占用。复制点别的再试，或在上方输入。",
         ),
         "clipboard_restore_failed" => ("剪贴板恢复未完成", "请检查剪贴板内容；本次没有继续查询。"),
         "timeout" => ("取词有些慢", "重新选词后再试，或在上方输入。"),
@@ -317,6 +318,15 @@ mod tests {
         assert_ne!(
             capture_notice("protected").message,
             capture_notice("no_selection").message
+        );
+        // 12-01. Catches: the clipboard notice not saying what is wrong or what to do (a
+        // 100 MB video on the clipboard; "暂时无法保留剪贴板" gave no hint to copy else).
+        let clipboard = capture_notice("clipboard_unavailable");
+        assert!(clipboard.title.contains("太大"), "{}", clipboard.title);
+        assert!(
+            clipboard.message.contains("复制点别的"),
+            "{}",
+            clipboard.message
         );
         // Every code the capture layer reports has its own notice, not the fallback.
         use crate::capture::selection::Selection;

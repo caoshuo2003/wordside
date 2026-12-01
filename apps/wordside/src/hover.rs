@@ -34,12 +34,18 @@ const DRAG_CHARS: usize = 80;
 
 /// Whether a capture with this failure leaves hover lookup going: nothing selected, or
 /// nothing the program would give (an image, a video, a scanned page), or no answer in
-/// time. Failures that mean the text is protected or something went wrong keep their own
-/// notice.
+/// time, or a clipboard that could not be kept (so nothing was copied or read, and hover
+/// lookup never touches the clipboard). Failures that mean the text is protected or
+/// something went wrong (the clipboard not put back) keep their own notice.
 pub fn enters(code: &str) -> bool {
     matches!(
         code,
-        "no_selection" | "unreported_selection" | "unsupported" | "copy_unavailable" | "timeout"
+        "no_selection"
+            | "unreported_selection"
+            | "unsupported"
+            | "copy_unavailable"
+            | "clipboard_unavailable"
+            | "timeout"
     )
 }
 
@@ -107,14 +113,13 @@ pub struct Found {
 }
 
 /// What looking a found word up asks the dictionary for, in turn (the first it has is
-/// shown): the word as hover lookup read it, never put through the selection's rule again
-/// (`macOS/Windows`, `page_down`, `e.g.` would fail it); for a word read again, with `1` and
-/// `0` between letters as `l` and `o` (round 5); then a selection's fallbacks.
+/// shown): with `1` and `0` between letters as `l` and `o` first (round 5 did it only for a
+/// word read again, and after the word as read; 12-01: OCR's digits in a word are letters),
+/// then the word as hover lookup read it, never put through the selection's rule again
+/// (`macOS/Windows`, `page_down`, `e.g.` would fail it); then a selection's fallbacks.
 pub fn queries(found: &Found) -> Vec<String> {
-    let mut words = vec![found.text.clone()];
-    if found.again {
-        words.extend(ocr::fix_digits(&found.text));
-    }
+    let mut words: Vec<String> = ocr::fix_digits(&found.text).into_iter().collect();
+    words.push(found.text.clone());
     for word in crate::selection_input::fallback_words(&found.text) {
         if !words.contains(&word) {
             words.push(word);
@@ -1080,6 +1085,9 @@ mod tests {
             "unsupported",
             "copy_unavailable",
             "timeout",
+            // The clipboard could not be kept, so nothing was copied and nothing read
+            // (12-01: a copied file left the shortcut stuck on this notice).
+            "clipboard_unavailable",
         ] {
             assert!(enters(code), "{code}");
         }
@@ -1088,7 +1096,6 @@ mod tests {
             "source_changed",
             "invalid_selection",
             "access_denied",
-            "clipboard_unavailable",
             "clipboard_restore_failed",
             "read_error",
         ] {
@@ -1612,9 +1619,14 @@ mod tests {
             tone: Tone::Light,
             again,
         };
-        assert_eq!(queries(&at("deve10per", true)), ["deve10per", "developer"]);
-        assert_eq!(queries(&at("deve10per", false)), ["deve10per"]);
-        assert_eq!(queries(&at("l10n", false)), ["l10n"]);
+        // 12-01: digits between letters are letters first, read again or not (the first
+        // reading gave `deve10per` and the card looked up only that).
+        for again in [true, false] {
+            assert_eq!(queries(&at("deve10per", again)), ["developer", "deve10per"]);
+        }
+        assert_eq!(queries(&at("l10n", false)), ["llon", "l10n"]);
+        // A digit not between letters stays (then the selection's fallback, `mp`).
+        assert_eq!(queries(&at("mp3", false)), ["mp3", "mp"]);
         for kept in ["macOS/Windows", "page_down", "e.g."] {
             assert_eq!(queries(&at(kept, false))[0], kept);
             assert_eq!(crate::selection_input::selected_word(kept), None, "{kept}");

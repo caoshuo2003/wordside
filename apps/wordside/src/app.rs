@@ -1932,7 +1932,8 @@ impl App {
                     // As hover lookup read it, never through the selection's rule again
                     // (a bug since round 2: `macOS/Windows` said the input was invalid).
                     let words = hover::queries(&found);
-                    self.query = found.text;
+                    // The first asked for: digits between letters already letters.
+                    self.query = words[0].clone();
                     self.typing = None;
                     self.fetch(false, words.clone());
                     self.hover_words = Some(words);
