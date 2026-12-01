@@ -18,7 +18,12 @@ use ::windows::{
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
         },
-        UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2},
+        UI::{
+            Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2},
+            WindowsAndMessaging::{
+                MsgWaitForMultipleObjects, PeekMessageW, MSG, PM_NOREMOVE, QS_ALLINPUT,
+            },
+        },
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1034,8 +1039,22 @@ pub fn helper_entry() -> bool {
     if std::env::args().nth(1).as_deref() != Some("--wordside-selection-helper") {
         return false;
     }
+    started();
     serve(selected_text_diagnosed);
     true
+}
+/// Tells Windows the helper is up. Until a new GUI process first looks for window messages,
+/// Windows counts it as still starting and shows the "working in background" pointer (a
+/// circle by the arrow) for up to about 7 s. The helper never reads messages, so every start
+/// left that circle turning; hover lookup hides it with the other pointers and it showed
+/// when they came back. Waiting for messages for no time at all ends it (a look with
+/// `PeekMessageW` alone does not: measured with `WaitForInputIdle`, which stayed timed out).
+fn started() {
+    unsafe {
+        let mut message = MSG::default();
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        let _ = MsgWaitForMultipleObjects(None, false, 0, QS_ALLINPUT);
+    }
 }
 #[cfg(test)]
 mod tests {
