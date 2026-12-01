@@ -6,6 +6,7 @@
 //! So one stream stays open while sounds are being played and each sound goes into it; the
 //! first sound after it opens has silence in front, for the device to wake up during.
 use crate::card::allowed_link;
+use crate::verify::{Failure, Kind, Reply};
 use std::{
     sync::{Once, OnceLock},
     time::Duration,
@@ -23,7 +24,7 @@ use windows::{
     },
 };
 
-const CLIP_LIMIT: usize = 2 * 1024 * 1024;
+pub const CLIP_LIMIT: usize = 2 * 1024 * 1024;
 /// Decoded sound, about a minute of CD audio: far more than any pronunciation.
 const PCM_LIMIT: usize = 12 * 1024 * 1024;
 const FETCH_LIMIT: Duration = Duration::from_secs(10);
@@ -54,9 +55,16 @@ pub async fn fetch(url: &str) -> std::result::Result<Vec<u8>, ()> {
             .build()
             .unwrap_or_default()
     });
+    let deadline = std::time::Instant::now() + FETCH_LIMIT;
+    // Through the verified browser when there is one (see verify.rs).
+    if let Some(reply) = crate::verify::get(url, Kind::Bytes, deadline, false).await {
+        return browser_clip(reply);
+    }
+    let mut stopped = false;
     let read = async {
         let mut response = client.get(url).send().await.map_err(|_| ())?;
         if !response.status().is_success() {
+            stopped = matches!(response.status().as_u16(), 403 | 429);
             return Err(());
         }
         let mut clip = Vec::new();
@@ -68,9 +76,29 @@ pub async fn fetch(url: &str) -> std::result::Result<Vec<u8>, ()> {
         }
         Ok(clip)
     };
-    tokio::time::timeout(FETCH_LIMIT, read)
+    let direct = tokio::time::timeout(FETCH_LIMIT, read)
         .await
-        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    if direct.is_err() && stopped {
+        if let Some(reply) = crate::verify::get(url, Kind::Bytes, deadline, true).await {
+            return browser_clip(reply);
+        }
+    }
+    direct
+}
+
+/// A sound from the verified browser: Cambridge only, whole, within the limit.
+fn browser_clip(reply: std::result::Result<Reply, Failure>) -> std::result::Result<Vec<u8>, ()> {
+    match reply {
+        Ok(Reply {
+            status: 200,
+            url,
+            bytes: Some(clip),
+            failed: false,
+            ..
+        }) if allowed_link(&url) && clip.len() <= CLIP_LIMIT => Ok(clip),
+        _ => Err(()),
+    }
 }
 
 fn start() {

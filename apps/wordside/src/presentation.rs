@@ -106,16 +106,6 @@ pub fn pos_label(pos: &str) -> (String, String) {
     (zh.to_owned(), en)
 }
 
-/// Cambridge marks senses from its other dictionaries with a dataset id.
-pub fn source_label(id: &str) -> String {
-    match id.to_lowercase().as_str() {
-        "cald4" => "剑桥高阶英语".into(),
-        "cacd" => "剑桥美式英语".into(),
-        "cbed" => "剑桥商务英语".into(),
-        _ => id.to_owned(),
-    }
-}
-
 /// What a failed capture tells the user, by the capture's stable code. 0.2.0 put its input
 /// below the notice; here the input row is the card's top, hence "上方".
 pub fn capture_notice(code: &str) -> Notice {
@@ -127,31 +117,16 @@ pub fn capture_notice(code: &str) -> Notice {
         "source_changed" => ("请重新选词", "回到原来的窗口，选中单词后再试。"),
         "invalid_selection" => ("请选中英文单词", "选择一个单词或简短短语，也可以直接输入。"),
         "copy_unavailable" => ("这里暂时无法取词", "重新选中后再试，或在上方直接输入。"),
+        // 12-01: say what is wrong and the way out (copy something small, then retry).
         "clipboard_unavailable" => (
-            "暂时无法保留剪贴板",
-            "当前内容保持不变，可以在上方直接输入。",
+            "剪贴板内容太大，取不到词",
+            "也可能正被占用。复制点别的再试，或在上方输入。",
         ),
         "clipboard_restore_failed" => ("剪贴板恢复未完成", "请检查剪贴板内容；本次没有继续查询。"),
         "timeout" => ("取词有些慢", "重新选词后再试，或在上方输入。"),
         _ => ("暂时没有读到文字", "重新选词后再试，或在上方输入。"),
     };
     notice(title, message, NoticeAction::Correct)
-}
-
-/// Turns a shortcut failure into advice without showing the raw error.
-pub fn shortcut_notice(error: &str) -> &'static str {
-    if error.contains("占用") {
-        "这组快捷键已被占用，请换一组。"
-    } else if error.contains("未响应") || error.contains("重新启动") {
-        "快捷键暂不可用，请重启 WordSide。"
-    } else if ["修饰键重复", "只能包含", "请使用 Ctrl", "需包含 Ctrl"]
-        .iter()
-        .any(|part| error.contains(part))
-    {
-        "请使用 Ctrl 或 Alt 搭配一个字母、数字或功能键。"
-    } else {
-        "快捷键未能保存，请稍后再试。"
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,14 +277,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dataset_ids_read_as_dictionary_names() {
-        assert_eq!(source_label("cbed"), "剑桥商务英语");
-        assert_eq!(source_label("CALD4"), "剑桥高阶英语");
-        assert_eq!(source_label("xyz"), "xyz");
-        assert_eq!(source_label("constructor"), "constructor");
-    }
-
     fn pron(pos: &str, lang: &str, pron: &str, url: &str) -> Pronunciation {
         Pronunciation {
             pos: pos.into(),
@@ -352,6 +319,15 @@ mod tests {
             capture_notice("protected").message,
             capture_notice("no_selection").message
         );
+        // 12-01. Catches: the clipboard notice not saying what is wrong or what to do (a
+        // 100 MB video on the clipboard; "暂时无法保留剪贴板" gave no hint to copy else).
+        let clipboard = capture_notice("clipboard_unavailable");
+        assert!(clipboard.title.contains("太大"), "{}", clipboard.title);
+        assert!(
+            clipboard.message.contains("复制点别的"),
+            "{}",
+            clipboard.message
+        );
         // Every code the capture layer reports has its own notice, not the fallback.
         use crate::capture::selection::Selection;
         for failure in [
@@ -361,17 +337,6 @@ mod tests {
         ] {
             let (code, _) = failure.failure().unwrap();
             assert_ne!(capture_notice(code), capture_notice("read_error"), "{code}");
-        }
-    }
-
-    // Ported from 0.2.0 `shortcut failures preserve useful conflict guidance without exposing raw errors`.
-    #[test]
-    fn shortcut_failures_keep_useful_guidance_without_raw_errors() {
-        assert!(shortcut_notice("这组快捷键已被其他程序占用。原快捷键仍保留。").contains("占用"));
-        assert!(shortcut_notice("快捷键服务未响应，请重新启动 WordSide。").contains("重启"));
-        assert!(shortcut_notice("快捷键修饰键重复。").contains("Ctrl 或 Alt"));
-        for raw in ["API HTTP 502 definition.translation UNKNOWN_OS_ERROR", ""] {
-            assert_eq!(shortcut_notice(raw), "快捷键未能保存，请稍后再试。");
         }
     }
 

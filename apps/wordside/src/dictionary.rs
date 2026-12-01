@@ -3,6 +3,8 @@
 mod http;
 #[path = "dictionary/parser.rs"]
 pub mod parser;
+#[path = "dictionary/senses.rs"]
+mod senses;
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -79,6 +81,26 @@ impl std::fmt::Display for QueryError {
     }
 }
 
+use crate::verify::{Failure, Kind, Reply};
+
+/// A page from the verified browser, judged by the same rules as a direct request.
+fn browser_page(reply: Result<Reply, Failure>) -> Result<String, QueryError> {
+    match reply {
+        Ok(reply) if !reply.failed => http::page_reply(reply.status, &reply.url, reply.text),
+        Ok(_) | Err(Failure::Gone) => Err(QueryError::unavailable()),
+        Err(Failure::Timeout) => Err(QueryError::timeout()),
+    }
+}
+
+/// Adds `senses` (see `senses.rs`) to a parsed entry, when the page lines up with it.
+fn with_senses(mut entry: Value, html: &str) -> Value {
+    let count = entry["definition"].as_array().map_or(0, Vec::len);
+    if let Some(senses) = senses::read(html, count) {
+        entry["senses"] = senses;
+    }
+    entry
+}
+
 pub struct Backend {
     client: Mutex<Option<reqwest::Client>>,
     closed: AtomicBool,
@@ -137,7 +159,20 @@ impl Backend {
         deadline: Instant,
     ) -> Result<String, QueryError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        http::read_html(client, self.transport_url(url), deadline).await
+        // After the person passed Cambridge's check in WordSide's browser, pages come
+        // through that browser (verify.rs); until then, and in the command-line tools,
+        // `verify::get` says no and the request goes out directly as before.
+        if let Some(reply) = crate::verify::get(url.as_str(), Kind::Text, deadline, false).await {
+            return browser_page(reply);
+        }
+        let direct = http::read_html(client, self.transport_url(url.clone()), deadline).await;
+        if matches!(&direct, Err(error) if error.code.as_deref() == Some("CAMBRIDGE_BLOCKED")) {
+            if let Some(reply) = crate::verify::get(url.as_str(), Kind::Text, deadline, true).await
+            {
+                return browser_page(reply);
+            }
+        }
+        direct
     }
     async fn execute(
         &self,
@@ -158,8 +193,12 @@ impl Backend {
             Ok(html) => {
                 // CPU-only, bounded HTML work runs away from the webview/async executor.
                 // Keep the slot inside the closure if its caller cancels while parsing.
-                let parsing =
-                    tokio::task::spawn_blocking(move || (parser::parse_page(&html), permit));
+                // The phrase and group of each meaning are read beside the parser, which stays
+                // as it is; they go into the entry under `senses`.
+                let parsing = tokio::task::spawn_blocking(move || {
+                    let parsed = parser::parse_page(&html).map(|entry| with_senses(entry, &html));
+                    (parsed, permit)
+                });
                 let (result, permit) =
                     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), parsing)
                         .await

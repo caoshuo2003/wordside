@@ -15,6 +15,12 @@ pub struct Definition {
     pub text: String,
     pub translation: String,
     pub examples: Vec<Example>,
+    /// The fixed phrase this meaning explains (`set light to something`), or empty.
+    pub phrase: String,
+    /// The phrase's labels as the page gives them (`plural`, `informal`, `UK`).
+    pub labels: Vec<String>,
+    /// Which group of meanings it is in; meanings of one group share the number.
+    pub group: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,7 +187,41 @@ fn read_definition(value: &Value) -> Checked<Definition> {
         text: meaning,
         translation,
         examples,
+        phrase: String::new(),
+        labels: Vec::new(),
+        group: 0,
     })
+}
+
+/// Fills in each meaning's phrase and group from `senses` (read beside the parser). Without
+/// it, or when it doesn't line up, every meaning is its own group and none is a phrase.
+fn apply_senses(definitions: &mut [Definition], senses: Option<&Value>) {
+    let senses = senses
+        .and_then(Value::as_array)
+        .filter(|list| list.len() == definitions.len());
+    for (index, definition) in definitions.iter_mut().enumerate() {
+        let sense = senses.and_then(|list| list.get(index));
+        definition.phrase = sense
+            .and_then(|s| s.get("phrase"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        definition.labels = sense
+            .and_then(|s| s.get("labels"))
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        definition.group = sense
+            .and_then(|s| s.get("group"))
+            .and_then(Value::as_u64)
+            .map_or(index, |group| group as usize);
+    }
 }
 
 pub fn word_url(word: &str, language: &str) -> String {
@@ -252,10 +292,11 @@ pub fn read_api_entry(payload: &Value, query: &str, language: &str) -> Checked<E
         .iter()
         .map(|value| text(Some(value)))
         .collect::<Checked<Vec<_>>>()?;
-    let definitions = list(data.get("definition"))?
+    let mut definitions = list(data.get("definition"))?
         .iter()
         .map(read_definition)
         .collect::<Checked<Vec<_>>>()?;
+    apply_senses(&mut definitions, data.get("senses"));
     let mut pronunciation = Vec::new();
     for value in list(data.get("pronunciation"))? {
         let item = value.as_object().ok_or_else(LookupError::invalid)?;
@@ -371,6 +412,28 @@ mod tests {
         assert_eq!(result.definitions.len(), 1);
         assert_eq!(result.definitions[0].examples[0].translation, "合成例句");
         assert_eq!(result.definitions[0].source, "TEST");
+    }
+
+    // Catches: a phrase put on the wrong meaning, and a mismatched `senses` list being used.
+    #[test]
+    fn phrases_and_groups_come_from_senses_only_when_they_line_up() {
+        let definition = json!({"text":"m","translation":"","pos":"noun","example":[]});
+        let entry = |senses: Value| {
+            read_api_entry(&json!({"entry":{"word":"light","pos":[],"definition":[definition.clone(), definition.clone()],"pronunciation":[],"senses":senses}}), "light", "en-cn").unwrap()
+        };
+        let lined_up = entry(
+            json!([{"phrase":"","group":0},{"phrase":"set light to something","labels":["UK"],"group":0}]),
+        );
+        assert_eq!(lined_up.definitions[1].labels, ["UK"]);
+        assert!(lined_up.definitions[0].labels.is_empty());
+        assert_eq!(lined_up.definitions[0].phrase, "");
+        assert_eq!(lined_up.definitions[1].phrase, "set light to something");
+        assert_eq!(lined_up.definitions[1].group, 0);
+        for odd in [json!([{"phrase":"x","group":0}]), json!("bad"), json!(null)] {
+            let entry = entry(odd);
+            assert_eq!(entry.definitions[1].phrase, "");
+            assert_eq!(entry.definitions[1].group, 1, "each meaning its own group");
+        }
     }
 
     #[test]

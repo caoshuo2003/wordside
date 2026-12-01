@@ -7,30 +7,42 @@
 ```mermaid
 flowchart LR
     T[托盘 / 快捷键 / 再次启动] --> A[app.rs 消息循环]
-    I[卡片里输入] --> A
+    I[卡片里打字] --> A
     A --> S[service.rs 缓存与门控]
     S --> D[dictionary/ 读取单词 API]
     D --> G[Cambridge 网页]
+    D -. 被拦且验证过 .-> V[verify.rs / webview.rs<br>WebView2]
+    V --> G
     S --> E[entry.rs 词条校验]
     E --> C[card.rs 卡片状态]
     C --> R[render.rs 排版与绘制]
+    M[motion.rs 滚动与动画] --> R
 ```
 
-一个进程、一个窗口，没有 WebView。启动只在托盘待命；隐藏卡片时释放绘制资源并裁剪工作集；tokio 运行时在第一次查词时才创建。
+平时一个进程、一个窗口，没有 WebView。只有被 Cloudflare 拦下、用户点了“去 Cambridge 验证”（或之前验证过）时才启动 WebView2，闲置 3 分钟关掉。启动只在托盘待命；隐藏卡片时释放绘制资源并裁剪工作集；tokio 运行时在第一次查词时才创建。
 
 | 文件 | 责任 |
 |---|---|
 | `main.rs`、`cli.rs` | 入口；`--wordside-dictionary-probe/-parse/-licenses` 不开窗口，名称和输出与 0.2.0 相同 |
-| `app.rs` | 窗口和消息循环、单实例（命名事件）、快捷键注册、玻璃效果、悬停和键盘的弹起动画、设置页和右键菜单的动作 |
-| `card.rs` | 卡片里显示什么、按键怎么走：词性分组和读音、选中与展开、发音状态、设置页的行和录制快捷键。不调用 Windows，测试直接覆盖 |
-| `render.rs` | DirectWrite 排版、命中测试、Direct2D 绘制；限高、滚动和底部渐隐 |
+| `app.rs` | 窗口和消息循环、单实例（命名事件）、快捷键注册、玻璃效果、打字换词、动画计时器（有东西在动时才开，停下就关）、右键菜单的动作（含固定卡片）、设置页改动的落实、关着自动划词时把读到的词交给小点 |
+| `card.rs` | 卡片里显示什么、按键怎么走：词性分组和读音、高亮哪一条和哪几条的例句展开、发音状态。不调用 Windows，测试直接覆盖 |
+| `motion.rs` | 卡片怎么动：滚轮平滑滚动、到头时边缘发亮、代替滚动条的柔光的位置、释义的高亮和变暗、例句展开时各行的位置。只有数字，测试直接覆盖 |
+| `render.rs` | DirectWrite 排版、命中测试、Direct2D 绘制；限高、上下渐隐、柔光。每条释义连同例句只排版一次，展开动画只移动位置 |
 | `settings.rs` | 读写 `%APPDATA%\local.wordside.dictionary.api-preview\settings.json`；每个字段单独读取，不认识的字段原样写回；先写临时文件再替换 |
-| `tray.rs`、`menu.rs`、`icon.rs` | 托盘图标和菜单、系统弹出菜单、代码绘制的图标（托盘现画，软件图标导出为 `assets/wordside.ico`） |
+| `tray.rs`、`menu.rs`、`icon.rs` | 托盘图标（单击开收设置页）和菜单（只有“退出”）、系统弹出菜单、代码绘制的图标（托盘现画，软件图标导出为 `assets/wordside.ico`） |
+| `settings_page.rs`、`panel.rs` | 设置页：`settings_page.rs` 是纯逻辑（焦点和按键、快捷键一行的样子和原因、贴托盘那一角、托盘点击开收），测试覆盖；`panel.rs` 是它自己的小窗口，Direct2D 画，失去焦点收起 |
+| `hover.rs`、`hover_view.rs`、`ocr.rs` | 悬空取词：按下快捷键时取词层先发 `Card::shortcut_pressed`，app 当场进入；`hover.rs` 是纯逻辑状态机（停住、读、高亮、按段、拖选、出卡片、退出，以及按下快捷键到取词结果之间的 `Shortcut`），测试覆盖；`hover_view.rs` 是指针图标（工字加小圈）和高亮两个截屏时排除的分层窗口、只在悬空取词期间装的钩子、藏和恢复系统箭头、读屏幕的线程，打开卡片时发 `WM_HOVER`；`ocr.rs` 截指针附近交给 `Windows.Media.Ocr`，从结果挑词、算亮度（纯函数，测试覆盖） |
+| `dot.rs` | 关着自动划词时的小点：位置、可点范围、深浅是纯函数，测试覆盖；两个让鼠标穿过的分层窗口轮流显示，悬停和按下由只在小点显示时装的钩子判断，打开卡片时发 `WM_DOT` |
 | `audio.rs` | 只从 Cambridge 下载发音到内存，用 Media Foundation 解码、XAudio2 播放，不写磁盘；连续播放共用一条输出流，免得开头被吞 |
 | `service.rs`、`lookup.rs`、`cache.rs` | 查询编排：按词门控、内存缓存、英汉缺词回退英英、取消 |
 | `entry.rs`、`presentation.rs` | 词条校验、提示文案（移植自 0.2.0 的 `shared/dictionary.ts`、`presentation.ts`） |
-| `dictionary/` | 读取单词 API，从 0.2.0 原样搬来 |
-| `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来 |
+| `dictionary/` | 读取单词 API，解析从 0.2.0 原样搬来；`senses.rs` 在旁边另读每条释义的短语和所在的意思组（解析不读这两项），加在结果的 `senses` 里。`http.rs` 取网页：先直接请求；验证过就经 WebView2 取，回来的网页按同一套规则判断（`page_reply`） |
+| `verify.rs` | Cambridge 验证的规则（纯状态机，测试覆盖）、页面里 `fetch` 的脚本和回复、查询线程和浏览器线程之间的队列。规则：网站脚本只在用户打开、显示着的窗口里运行；后台启动的一律关脚本；单词只出现在 `no-store` 的同源 `fetch` 里，不导航到词条页；收到 403/429 就关掉并忘掉这次验证 |
+| `webview.rs` | WebView2 自己的线程、窗口和消息循环：验证窗口打开首页，每秒读一次页面是否已通过；通过后关掉，换一个关脚本、省内存参数的 WebView2 停在 `robots.txt`，经它取网页和发音；数据目录在 `%LOCALAPPDATA%\local.wordside.dictionary.api-preview\WebView2` |
+| `capture/` | Windows 选区、快捷键、源窗口与读取隔离、复制校对，从 0.2.0 整体搬来；0.4.0 起读到词后再问它在屏幕上的位置（`Located`），连同来源程序名交给卡片 |
+| `placement.rs` | 卡片放哪：输入框下、那一行下 10 px，放不下放上方；没有位置按点放。纯函数，测试覆盖 |
+| `backdrop.rs` | 卡片背后是什么：把弹出前读到的那块屏幕按块求平均色，决定卡片深浅、哪里加厚底色、透出什么彩光、滚动柔光用什么颜色。纯函数，测试覆盖；读屏幕本身（`grab`）在 `app.rs` |
+| `dismiss_guard.rs` | 卡片显示时才装的钩子：卡片外滚一下（吞掉）、在原窗口打字、移动原窗口都让卡片收起；收起就卸下 |
 | `shortcut.rs`、`selection_input.rs` | 快捷键文本解析；输入清理（见下文） |
 | `build.rs` | 把第三方许可清单和图标编进 exe |
 

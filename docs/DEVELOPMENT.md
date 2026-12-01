@@ -61,6 +61,9 @@ cargo build --manifest-path apps/wordside/Cargo.toml --release
 | `--parse <html>` | 解析保存的网页并显示 |
 | `--first-paint` | 打印启动到首次绘制的毫秒数后退出 |
 | `--stay` | 失去焦点时不自动隐藏 |
+| `--settings`（加 `--recording`） | 打开设置页，和单击托盘一样（加 `--recording` 时直接在录制） |
+| `--dot` | 在离屏幕右下角 450 × 350 像素处的“词尾”下方出小点，看样子和深浅；悬停、点击不打开卡片 |
+| `--hover`（加 `--hover-visible`） | 在屏幕 (600, 400) 像素处出悬空取词的指针（工字加小圈），并真的识别一次那里的词、照规则画出高亮（组合词是那一段加整个词的垫底）和线，线走满也不开卡片；不装钩子、不藏系统箭头，指针移动不跟随。加 `--hover-visible` 时指针和高亮能被截屏拍到（平时截屏时排除） |
 | `--light`、`--dark`、`--opaque`、`--gpu` | 强制外观、关闭玻璃、改用 GPU 渲染 |
 | `--dpi <n>` | 按指定 DPI 绘制，如 `--dpi 96` 在高分屏上看 1080p（100%）的效果 |
 | `--sound <file>` | 所有读音都播放这个本地文件，用于在访问不到 Cambridge 的电脑上测发音 |
@@ -85,7 +88,12 @@ cargo test --manifest-path apps/wordside/Cargo.toml
 wordside.exe --wordside-dictionary-probe en-cn:terminal en:runtime
 wordside.exe --wordside-dictionary-parse C:\temp\sample-page.html
 wordside.exe --wordside-dictionary-licenses
+wordside.exe --wordside-ocr-probe 400 300 1600 500
 ```
+
+量按下快捷键到悬空取词的指针出来的时间：先在 PowerShell 里 `$env:WORDSIDE_HOVER_TIMING = "1"`，再从这个窗口启动 exe；每次按下会往 exe 旁的 `hover-timing.log` 追加一行（`ring:` 钩子看到按下 → app 收到 → 指针画出，名字沿用第 2 轮的圆环；有选区时另一行 `card:` 按下到卡片出来；每次读屏一行 `read:`，记指针位置、认出几个词、指针下有没有词、挑没挑到能查的词、用时，接着一行 `rules:` 是状态机拿到结果后做了什么；指针进出 WordSide 自己的窗口时一行 `over WordSide:`；卡片在词旁出来时一行 `card: shown, on top`，看有没有别的程序的窗口盖在卡片上；关着自动划词时每次出小点一行 `dot:`，记拿没拿到词的矩形、它的大小和松开鼠标处离它左右上边多远），只有数字和是 / 否，不记单词，超过 64 KiB 不再写。
+
+`--wordside-ocr-probe <左> <上> <右> <下> [语言]` 截这块屏幕（像素）交给系统 OCR，打印认出的词、位置和耗时，用来看识别准不准；最后可以写一个已装的识别语言（如 `zh-Hans-CN`）来对照，不写就用程序实际用的英文识别；再写 `again` 就把这块当成悬空取词重读的那一条，放大后再认（倍数照程序的规则），写 `x3`、`x2.6` 就按给的倍数放大，同时打印倍数和 OCR 的最大图片边长；会打印屏幕上的字，输出不要提交。
 
 探针不使用卡片的缓存；后端计时不等于从选词到弹窗的完整耗时。在线查询不作为 CI 必需测试。
 

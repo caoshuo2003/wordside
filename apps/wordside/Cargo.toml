@@ -1,6 +1,6 @@
 [package]
 name = "wordside"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "A small, quiet selection dictionary for Windows"
 
@@ -23,6 +23,8 @@ idna_adapter = "=1.0.0"
 miniz_oxide = "0.9"
 # Named directly because the `implement` macro (pronunciation callback) expands to it.
 windows-core = "0.62"
+# Cambridge verification only (0.4.0 M2): started when Cloudflare stops a lookup, closed when idle.
+webview2-com = "0.39"
 
 [build-dependencies]
 miniz_oxide = "0.9"
@@ -36,6 +38,13 @@ regex = "1"
 [dependencies.windows]
 version = "0.62"
 features = [
+    # Hover lookup (0.4.0 M6): Windows' own OCR on a small grab around the pointer.
+    "Foundation",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",
@@ -60,6 +69,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

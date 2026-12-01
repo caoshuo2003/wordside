@@ -25,10 +25,17 @@ function licenseFiles(folder,depth=0){
 }
 const version=packages.get(data.resolve.root).version;
 const sections=[`WordSide ${version}\nWindows x64 native distribution; no Node runtime or JavaScript API dependencies are bundled.\nThis list includes native transitive/build dependencies conservatively.`,
- 'Cambridge parser port derived from Nongfsq/cambridge-dictionary-api\n'+readFileSync(join(root,'modules/cambridge-dictionary-api/LICENSE.txt'),'utf8')];
+ 'Cambridge parser port derived from Nongfsq/cambridge-dictionary-api\n'+readFileSync(join(root,'modules/cambridge-dictionary-api/LICENSE.txt'),'utf8'),
+ // webview2-com-sys links Microsoft's WebView2LoaderStatic.lib into the exe; LICENSE.txt and
+ // NOTICE.txt come from the Microsoft.Web.WebView2 1.0.3650.58 NuGet package.
+ ...['LICENSE','NOTICE'].map(kind=>`Microsoft WebView2 SDK 1.0.3650.58 (WebView2LoaderStatic.lib) ${kind}.txt\n`+readFileSync(join(root,`third-party/licenses/WebView2-SDK-${kind}.txt`),'utf8').replace(/\r\n?/g,'\n').trim())];
 const missing=[];
 const fallback={
  'selectors@0.38.0':['selectors-MPL-2.0.txt'],
+ // The webview2-rs crates ship no licence file; the text is the repository's LICENSE.
+ 'webview2-com@0.39.1':['webview2-rs-MIT.txt'],
+ 'webview2-com-macros@0.8.1':['webview2-rs-MIT.txt'],
+ 'webview2-com-sys@0.39.1':['webview2-rs-MIT.txt'],
 };
 const notices=[];
 for(const pkg of [...selected].map(id=>packages.get(id)).filter(pkg=>pkg.source).sort((a,b)=>a.name.localeCompare(b.name)||a.version.localeCompare(b.version))){

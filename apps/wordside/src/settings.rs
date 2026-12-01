@@ -10,19 +10,23 @@ use std::{
 };
 
 /// Changing it would lose every user's settings; it is the folder 0.2.0 used.
-const IDENTIFIER: &str = "local.wordside.dictionary.api-preview";
+pub(crate) const IDENTIFIER: &str = "local.wordside.dictionary.api-preview";
 pub const DEFAULT_HOTKEY: &str = crate::capture::shortcut::DEFAULT_HOTKEY;
 const THEMES: [&str; 3] = ["system", "light", "dark"];
-const KNOWN: [&str; 3] = ["enabled", "theme", "lookup_hotkey"];
+const KNOWN: [&str; 4] = ["enabled", "theme", "lookup_hotkey", "card_scale"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// Automatic lookup on selection. Off until the user turns it on.
+    /// Automatic lookup on selection. On by default since 0.4.0 (PRD D-4); a file that
+    /// says off stays off.
     pub enabled: bool,
-    /// `system`, `light` or `dark`.
+    /// `system` (自动), `light` or `dark`; see [`Appearance`].
     pub theme: String,
     /// Empty means the shortcut is turned off.
     pub lookup_hotkey: String,
+    /// How big the card is drawn, 0.8 to 1.4 (PRD 2.4 “卡片大小”). New in 0.4.0; a file
+    /// without it is 1.0. 0.2.0's `popup_size` is a different setting and stays untouched.
+    pub card_scale: f32,
     /// Everything else in the file, kept as it was.
     other: Map<String, Value>,
 }
@@ -30,15 +34,51 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             theme: "system".into(),
             lookup_hotkey: DEFAULT_HOTKEY.into(),
+            card_scale: crate::size::DEFAULT,
             other: Map::new(),
         }
     }
 }
 
+/// The settings page's 外观 (PRD 2.4): the card follows what is behind it unless fixed.
+/// 0.3.x wrote `system` by default, so it reads as 自动; a 0.3.x choice of light or dark
+/// stays fixed (maintainer, 2026-11-27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+    Auto,
+}
+
+impl Appearance {
+    /// The dots' order on the page: 浅、深、自动.
+    pub const ALL: [Appearance; 3] = [Appearance::Light, Appearance::Dark, Appearance::Auto];
+
+    pub fn from_setting(theme: &str) -> Self {
+        match theme {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Auto => "system",
+        }
+    }
+}
+
 impl Settings {
+    pub fn appearance(&self) -> Appearance {
+        Appearance::from_setting(&self.theme)
+    }
+
     pub fn decode(bytes: &[u8]) -> Self {
         let defaults = Self::default();
         let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(bytes) else {
@@ -57,6 +97,12 @@ impl Settings {
             .get("lookup_hotkey")
             .and_then(Value::as_str)
             .map_or(defaults.lookup_hotkey, str::to_owned);
+        let card_scale = fields
+            .get("card_scale")
+            .and_then(Value::as_f64)
+            .map_or(defaults.card_scale, |scale| {
+                crate::size::settle(scale as f32)
+            });
         for key in KNOWN {
             fields.remove(key);
         }
@@ -64,6 +110,7 @@ impl Settings {
             enabled,
             theme,
             lookup_hotkey,
+            card_scale,
             other: fields,
         }
     }
@@ -73,6 +120,9 @@ impl Settings {
         fields.insert("enabled".into(), json!(self.enabled));
         fields.insert("theme".into(), json!(self.theme));
         fields.insert("lookup_hotkey".into(), json!(self.lookup_hotkey));
+        // Saved as whole percents over 100, so the file reads 0.85, not 0.8500000238.
+        let percent = (crate::size::settle(self.card_scale) * 100.0).round() as f64;
+        fields.insert("card_scale".into(), json!(percent / 100.0));
         serde_json::to_vec_pretty(&Value::Object(fields)).unwrap_or_default()
     }
 }
@@ -209,11 +259,44 @@ mod tests {
                 settings.theme.as_str(),
                 settings.lookup_hotkey.as_str()
             ),
-            (false, "system", DEFAULT_HOTKEY)
+            (true, "system", DEFAULT_HOTKEY)
         );
         assert_eq!(settings.other["palette"], "stone");
         for broken in [&b""[..], b"not json", b"[1,2]", b"null"] {
             assert_eq!(Settings::decode(broken), Settings::default());
+        }
+    }
+
+    // Catches: the card size lost on restart, an odd value resetting other settings, and a
+    // value outside 80–140% being used as it is.
+    #[test]
+    fn the_card_size_survives_a_restart_and_odd_values_fall_back() {
+        let legacy =
+            Settings::decode(br#"{"enabled":true,"popup_size":{"width":520,"height":640}}"#);
+        assert_eq!(legacy.card_scale, 1.0, "files from before 0.4.0");
+        let mut settings = legacy.clone();
+        settings.card_scale = 0.85;
+        let encoded = settings.encode();
+        let text = String::from_utf8(encoded.clone()).unwrap();
+        assert!(text.contains("\"card_scale\": 0.85"), "{text}");
+        let again = Settings::decode(&encoded);
+        assert_eq!(again.card_scale, 0.85);
+        assert_eq!(
+            again.other["popup_size"]["width"], 520,
+            "0.2.0's size untouched"
+        );
+        assert!(again.enabled);
+        for (value, expected) in [
+            (json!("big"), 1.0),
+            (json!(3.0), 1.4),
+            (json!(0.1), 0.8),
+            (json!(1.234), 1.23),
+        ] {
+            let data = json!({"enabled":true,"card_scale":value});
+            let read = Settings::decode(&serde_json::to_vec(&data).unwrap());
+            assert!((read.card_scale - expected).abs() < 1e-4, "{value}");
+            assert!(read.enabled);
+            assert!(!read.other.contains_key("card_scale"));
         }
     }
 
@@ -236,5 +319,35 @@ mod tests {
     fn settings_live_where_0_2_0_kept_them() {
         let path = path().unwrap();
         assert!(path.ends_with(r"local.wordside.dictionary.api-preview\settings.json"));
+    }
+
+    // Catches: the 0.4.0 default (D-4) not applied, or applied over a file that says off.
+    #[test]
+    fn auto_lookup_is_on_by_default_but_a_saved_off_stays_off() {
+        assert!(Settings::default().enabled);
+        assert!(Settings::decode(br#"{"theme":"dark"}"#).enabled);
+        assert!(Settings::decode(b"").enabled);
+        assert!(!Settings::decode(br#"{"enabled":false}"#).enabled);
+    }
+
+    // Catches: 0.3.x's default `system` not read as 自动, a 0.3.x light or dark reset, or
+    // the dots written back as anything 0.2.0 can't read.
+    #[test]
+    fn the_appearance_reads_and_writes_the_old_theme_field() {
+        for (theme, appearance) in [
+            ("system", Appearance::Auto),
+            ("light", Appearance::Light),
+            ("dark", Appearance::Dark),
+        ] {
+            let read = Settings::decode(format!(r#"{{"theme":"{theme}"}}"#).as_bytes());
+            assert_eq!(read.appearance(), appearance);
+            assert_eq!(appearance.setting(), theme);
+        }
+        assert_eq!(Settings::default().appearance(), Appearance::Auto);
+        assert_eq!(Appearance::from_setting("purple"), Appearance::Auto);
+        assert_eq!(
+            Appearance::ALL,
+            [Appearance::Light, Appearance::Dark, Appearance::Auto]
+        );
     }
 }

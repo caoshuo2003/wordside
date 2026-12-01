@@ -1,25 +1,30 @@
 //! The window, the message loop and everything that reacts to input.
 use crate::{
     audio::{self, Speaker},
-    capture::{self, shortcut, Bridge, Card},
+    backdrop::{self, Backdrop, Rgb},
+    capture::{self, shortcut, Anchor, Bridge, Card, SourceApp},
     card::{
-        allowed_link, pressed_combo, sense_text, Content, EntryView, FailureView, SettingsChange,
-        SettingsKey, SettingsView, Sound,
+        allowed_link, allowed_settings, sense_text, Content, EntryView, FailureView, Sound, Verify,
+        LANGUAGE_SETTINGS,
     },
-    dictionary,
+    dictionary, dismiss_guard, dot,
     entry::{read_api_entry, Entry, LookupError},
-    menu,
-    presentation::shortcut_notice,
-    render::{self, Action, Frame, Strip, TextParams, Theme, DARK, INPUT_H, LIGHT, WIDTH},
+    hover, hover_view, menu,
+    motion::{Fade, Resize, Scene, RESIZE_TIME},
+    ocr, panel, placement,
+    render::{self, Action, Frame, Strip, TextParams, Theme, DARK, LIGHT, WIDTH},
     selection_input::{fallback_words, selected_word},
     service::Service,
-    settings::{self, Settings},
-    tray::{self, Command, WM_TRAY},
+    settings::{self, Appearance, Settings},
+    settings_page::{PageChange, Reason},
+    size,
+    tray::{self, WM_TRAY},
+    verify,
 };
 use serde_json::json;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
@@ -60,6 +65,45 @@ use windows::{
     },
 };
 
+/// Whether Windows has English OCR, asked once at start (off the window's thread) so the
+/// shortcut's press never waits on it; asked again when the typing card would say it is
+/// missing (round 2).
+static OCR_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ms(from: Instant, to: Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * 1000.0
+}
+
+/// With `WORDSIDE_HOVER_TIMING` set, appends a line to `hover-timing.log` beside the exe: how
+/// long from the hook seeing the shortcut to the app hearing it and on to the pointer drawn, or
+/// to a selection's card. Times only, never a word (round 2 handoff, “速度”). Hover lookup
+/// also notes what each reading found (counts and yes/no, never the text).
+pub(crate) fn note_timing(line: impl FnOnce() -> String) {
+    if std::env::var_os("WORDSIDE_HOVER_TIMING").is_none() {
+        return;
+    }
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("hover-timing.log")))
+    else {
+        return;
+    };
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 64 * 1024) {
+        return;
+    }
+    let line = line() + "\n";
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// The typing card's line when Windows has no English OCR (hover lookup, M6).
+const OCR_HINT: &str = "没有英文文字识别，点这里添加。";
 const WM_RESULT: u32 = WM_APP + 1;
 /// A pronunciation finished downloading.
 const WM_CLIP: u32 = WM_APP + 2;
@@ -75,8 +119,27 @@ const CLASS: windows::core::PCWSTR = w!("WordSideCard");
 /// Its existence marks the running copy; signalling it asks that copy to show the card.
 const INSTANCE: windows::core::PCWSTR = w!("Local\\WordSide-local.wordside.dictionary.api-preview");
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Drives the hovered row's pop-up, which runs for `LIFT_TIME`.
-const LIFT_TIMER: usize = 2;
+/// One animation frame: the card moves on a step. See `pace`.
+const WM_FRAME: u32 = WM_APP + 7;
+/// Something on the card is moving (scrolling, rows fading, examples opening).
+static ANIMATING: AtomicBool = AtomicBool::new(false);
+/// The pacing thread is running.
+static PACING: AtomicBool = AtomicBool::new(false);
+/// A frame is waiting in the queue, so a busy window doesn't pile them up.
+static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
+/// How far one wheel notch scrolls the senses, as a browser does.
+const NOTCH: f32 = 100.0;
+/// The loading bars brighten and dim once in this long.
+const PULSE: f32 = 1.2;
+/// The card's size in percent (PRD 2.4 “卡片大小”). Everything about the card is laid out in
+/// device-independent pixels; drawing at the window's DPI times this scales all of it.
+static CARD_PERCENT: AtomicU32 = AtomicU32::new(100);
+/// The size badge stays this long after the last change, then fades out over `BADGE_FADE`.
+const BADGE_HOLD: f32 = 0.9;
+const BADGE_FADE: f32 = 0.3;
+/// How close to the right edge, and to the bottom-right corner, a press resizes the card.
+const EDGE: f32 = 7.0;
+const CORNER: f32 = 16.0;
 /// While the audio stream is open: notices when a sound ends, and closes the stream once
 /// none has played for `SPEAKER_IDLE`.
 const SOUND_TIMER: usize = 4;
@@ -84,7 +147,6 @@ const SOUND_POLL_MS: u32 = 50;
 /// Readings clicked in quick succession share one stream; after this it closes, so the card
 /// costs nothing while it is only being read.
 const SPEAKER_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
-const LIFT_TIME: std::time::Duration = std::time::Duration::from_millis(220);
 /// Grayscale contrast for text on glass; Windows' default is 1.0. See `glass_text_params`.
 const GLASS_TEXT_CONTRAST: f32 = 1.6;
 const GLASS_TEXT_CONTRAST_LOW_DPI: f32 = 1.3;
@@ -110,13 +172,6 @@ fn runtime() -> &'static (tokio::runtime::Runtime, Arc<Service>) {
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ThemeChoice {
-    System,
-    Light,
-    Dark,
-}
-
 struct App {
     hwnd: HWND,
     d2d: ID2D1Factory,
@@ -127,18 +182,43 @@ struct App {
     frame: Frame,
     content: Content,
     query: String,
-    scroll: f32,
+    /// What the user is typing in place of the word; Enter looks it up.
+    typing: Option<String>,
+    /// The senses' scroll and everything else on the card that moves.
+    scene: Scene,
+    /// When the animation last advanced; None while nothing moves.
+    clock: Option<Instant>,
+    /// The window's height easing to the layout's after a change while the card shows.
+    resize: Option<Resize>,
+    /// Puts the card away when the reader moves on; only while it shows unpinned.
+    guard: Option<dismiss_guard::Guard>,
+    /// When the current lookup started, for the loading bars' pulse.
+    loading_since: Instant,
     /// Where the mouse is over the card, for the row tint; None once it leaves.
     mouse: Option<(f32, f32)>,
-    /// The row the mouse is over and when it got there, for its pop-up animation.
-    hover: Option<(i32, Instant)>,
-    /// The keyboard moved the selection last, so the selected row floats, not the hovered one.
+    /// The mouse is over a sense, so moving off it clears the highlight.
+    over_sense: bool,
+    /// The arrow keys moved the highlight last. A mouse resting on the card leaves it
+    /// there, even as the rows move under it, until the mouse itself moves.
     keyboard: bool,
     /// The button went down on a strip that scrolls: which, where, its scroll then, and
     /// whether it has moved far enough to be a drag rather than a click.
     strip_press: Option<(Strip, f32, f32, bool)>,
     pinned: bool,
-    choice: ThemeChoice,
+    /// What chooses the shade: 外观 on the settings page, or `--light` / `--dark`.
+    choice: Appearance,
+    /// `--light` or `--dark` was given: the setting is saved but doesn't apply.
+    forced: bool,
+    /// With automatic lookup off, the word read and where, while its dot shows (A1).
+    dot: Option<(String, Anchor)>,
+    /// The typing card from the shortcut says English OCR is missing (hover lookup, M6).
+    ocr_hint: bool,
+    /// The shortcut's press and the capture it starts (round 2: hover lookup at the press).
+    shortcut: hover::Shortcut,
+    /// What hover lookup's last card asked for, so Retry asks the same (`hover::queries`).
+    hover_words: Option<Vec<String>>,
+    /// When the hook saw the last press (for `WORDSIDE_HOVER_TIMING`).
+    pressed_at: Option<Instant>,
     dark: bool,
     glass: bool,
     serial: u64,
@@ -157,7 +237,6 @@ struct App {
     settings: Settings,
     settings_path: Option<PathBuf>,
     /// The settings page, while it is open in place of the card.
-    page: Option<SettingsView>,
     /// The capture thread's side of the state; None in development runs, which don't capture.
     bridge: Option<Arc<Bridge>>,
     /// The input hooks could not be installed, so automatic lookup can't work.
@@ -166,6 +245,33 @@ struct App {
     /// upwards from there, so it stays beside the word as the entry comes in.
     rise: Option<i32>,
     report_paint: Option<Instant>,
+    /// Resizing by the right edge or the corner, while the button is down.
+    size_drag: Option<SizeDrag>,
+    /// The last press on the edge or corner, to tell a double-click (back to 100%).
+    grip_press: Option<(Grip, Instant)>,
+    /// Wheel notches with Ctrl held, not yet a whole step (touchpads send fractions).
+    zoom_notches: f32,
+    /// The size badge's text and when the size last changed.
+    badge: Option<(IDWriteTextLayout, Instant)>,
+    /// How far down (screen pixels) a card above the word may grow once its top edge is pinned
+    /// (see `pin_top`): the bottom of the work area, past the word's line.
+    floor: Option<i32>,
+    /// How tall a card above the word stays at least (DIP), so that under its pinned top there
+    /// is room for its longest part of speech with its examples open (see `reserve`).
+    reserve: Option<f32>,
+    /// What was behind the card when it last opened (`grab`), averaged in cells; None until
+    /// then, when the screen couldn't be read, and once the card is put away.
+    backdrop: Option<Backdrop>,
+    /// The cells under the card as it opened, which choose its tone and its glow's colour.
+    beneath: Vec<Rgb>,
+    /// The tone `beneath` calls for; None when it can't tell, so the system's.
+    backdrop_dark: Option<bool>,
+    /// `backdrop`'s cells as the glass lays them over itself (`backdrop::layer`).
+    behind: Vec<u8>,
+    /// The scroll glow's colour, from the scene; None for the theme's own.
+    glow_colour: Option<u32>,
+    /// How strongly `behind` shows: it fades out once the card is dragged off it.
+    behind_fade: Fade,
 }
 
 /// Jobs the capture thread hands to the window's thread; `WM_CAPTURE` runs them.
@@ -195,8 +301,90 @@ fn bridge_for(hwnd: HWND, settings: &Settings, status_file: PathBuf) -> Arc<Brid
     })
 }
 
-fn flag(name: &str) -> bool {
+pub(crate) fn flag(name: &str) -> bool {
     std::env::args().any(|arg| arg == name)
+}
+
+/// The lowest a card's bottom edge goes on the window's screen: the work area's bottom, less
+/// the margin the card keeps from its edges.
+/// The card at its largest (140%) and tallest, in screen pixels at `dpi` / 96.
+fn largest(dpi: f32) -> (i32, i32) {
+    (
+        (WIDTH * dpi * size::MAX).ceil() as i32,
+        (render::MAX_CARD * dpi * size::MAX).ceil() as i32,
+    )
+}
+
+/// Reads the screen in `region` (left, top, right, bottom) and averages it in cells of
+/// `cell` pixels, before the card shows there. Only the averages are kept, in memory; the
+/// pixels are let go here. None when the screen can't be read (a secure desktop).
+pub(crate) unsafe fn grab(region: (i32, i32, i32, i32), cell: i32) -> Option<Backdrop> {
+    let (left, top, right, bottom) = region;
+    let (width, height) = (right - left, bottom - top);
+    if width <= 0 || height <= 0 || cell <= 0 {
+        return None;
+    }
+    let screen = GetDC(None);
+    if screen.is_invalid() {
+        return None;
+    }
+    let memory = CreateCompatibleDC(Some(screen));
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative: rows from the top.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let averaged = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        .ok()
+        .and_then(|bitmap| {
+            let old = SelectObject(memory, bitmap.into());
+            let copied = BitBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                left,
+                top,
+                SRCCOPY,
+            );
+            let averaged = (copied.is_ok() && !bits.is_null()).then(|| {
+                let pixels = std::slice::from_raw_parts(
+                    bits as *const u32,
+                    width as usize * height as usize,
+                );
+                Backdrop::average(pixels, width as usize, height as usize, left, top, cell)
+            });
+            SelectObject(memory, old);
+            let _ = DeleteObject(bitmap.into());
+            averaged
+        });
+    let _ = DeleteDC(memory);
+    ReleaseDC(None, screen);
+    averaged
+}
+
+fn work_bottom(hwnd: HWND) -> Option<i32> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then(|| info.rcWork.bottom - (placement::MARGIN * card_px(hwnd)).round() as i32)
+    }
 }
 
 fn option(name: &str) -> Option<String> {
@@ -267,12 +455,55 @@ fn window_dpi(hwnd: HWND) -> u32 {
         .unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
 }
 
+fn card_scale() -> f32 {
+    CARD_PERCENT.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+/// The DPI the card is drawn at: the window's, times the card's size.
+fn card_dpi(hwnd: HWND) -> f32 {
+    window_dpi(hwnd) as f32 * card_scale()
+}
+
+/// Card pixels per layout unit.
+fn card_px(hwnd: HWND) -> f32 {
+    card_dpi(hwnd) / 96.0
+}
+
+/// Where a press on the card resizes it, in layout units: the bottom-right corner, the right
+/// edge, or neither.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    Edge,
+    Corner,
+}
+
+fn grip_at(x: f32, y: f32, height: f32) -> Option<Grip> {
+    let right = |from: f32| (WIDTH - from..=WIDTH + 1.0).contains(&x);
+    if right(CORNER) && y >= height - CORNER {
+        Some(Grip::Corner)
+    } else if right(EDGE) {
+        Some(Grip::Edge)
+    } else {
+        None
+    }
+}
+
+/// A resize in progress: where the pointer went down (screen pixels), the size then, and the
+/// card's size in pixels then.
+#[derive(Clone, Copy)]
+struct SizeDrag {
+    grip: Grip,
+    from: (i32, i32),
+    scale: f32,
+    card: (f32, f32),
+}
+
 /// The taskbar has its own light or dark setting, apart from the apps'.
 pub fn light_taskbar() -> bool {
     personalize(w!("SystemUsesLightTheme")) == Some(1)
 }
 
-fn personalize(value: windows::core::PCWSTR) -> Option<u32> {
+pub(crate) fn personalize(value: windows::core::PCWSTR) -> Option<u32> {
     let mut data = 0u32;
     let mut size = size_of::<u32>() as u32;
     let status = unsafe {
@@ -350,12 +581,28 @@ impl App {
         }
     }
 
+    /// Dark over a dark background, light over a light one, the system's when the
+    /// background can't tell (PRD 2.4 “外观”); `--dark` and `--light` force one.
     fn refresh_theme(&mut self) {
         self.dark = match self.choice {
-            ThemeChoice::Dark => true,
-            ThemeChoice::Light => false,
-            ThemeChoice::System => personalize(w!("AppsUseLightTheme")) == Some(0),
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::Auto => self
+                .backdrop_dark
+                .unwrap_or_else(|| personalize(w!("AppsUseLightTheme")) == Some(0)),
         };
+        self.glow_colour = backdrop::scene_glow(&self.beneath, self.dark);
+        let fill = self.theme().fill();
+        self.behind = self.backdrop.as_ref().map_or_else(Vec::new, |backdrop| {
+            backdrop
+                .cells
+                .iter()
+                .flat_map(|&rgb| {
+                    let [r, g, b, a] = backdrop::layer(rgb, self.dark, fill);
+                    [b, g, r, a].map(|value| (value * 255.0).round() as u8)
+                })
+                .collect()
+        });
         let dark = BOOL::from(self.dark);
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -369,14 +616,249 @@ impl App {
 
     /// Rebuilds the layout. The window follows on the next `fit`, outside this borrow.
     fn rebuild(&mut self) {
-        let frame = match &self.page {
-            Some(page) => render::build_settings(&self.dwrite, page, &self.settings),
-            None => render::build(&self.dwrite, &self.content, &self.query, self.pinned),
-        };
+        let before = self.frame.height();
+        let shown = self.resize.map_or(before, |resize| resize.at(before));
+        let frame = render::build(
+            &self.dwrite,
+            &self.content,
+            render::Head {
+                typing: self.typing.as_deref(),
+                query: &self.query,
+                hint: self.ocr_hint.then_some(OCR_HINT),
+            },
+        );
         if let Ok(frame) = frame {
             self.frame = frame;
         }
-        self.scroll = self.scroll.clamp(0.0, self.frame.max_scroll());
+        self.reserve();
+        self.apply_floor();
+        if self.scene.opening.len() != self.frame.senses() {
+            self.restart();
+        }
+        self.frame.set_opening(self.scene.opening());
+        self.scene.glide.clamp(self.frame.max_scroll());
+        // Another part of speech, the result arriving, another word: the card eases to its
+        // new height instead of jumping. A card that isn't showing yet opens at its size.
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.resize = None;
+        } else if (self.frame.height() - before).abs() > 0.5 {
+            self.resize = Some(Resize::from(shown));
+            self.animate();
+        }
+    }
+
+    /// New content, another part of speech or another page: the list starts at the top,
+    /// with nothing moving.
+    fn restart(&mut self) {
+        let (count, open) = match &self.content {
+            Content::Entry(view) => (view.visible().len(), view.open.clone()),
+            _ => (0, BTreeSet::new()),
+        };
+        self.scene.reset(count, &open);
+        self.over_sense = false;
+        self.keyboard = false;
+    }
+
+    /// Sense `index` glides into view, all of its examples if they are opening.
+    fn reveal(&mut self, index: usize) {
+        let Content::Entry(view) = &self.content else {
+            return;
+        };
+        let open = view.open.contains(&index);
+        let glide = self.scene.glide;
+        let to = self.frame.reveal_sense(index, glide.target, open);
+        if to != glide.target {
+            self.scene.glide.glide_to(to, self.frame.max_scroll());
+            self.scene.scrolled();
+        }
+    }
+
+    /// Something started to move: advance it frame by frame until it settles.
+    fn animate(&mut self) {
+        if self.clock.is_none() {
+            self.clock = Some(Instant::now());
+            ANIMATING.store(true, Ordering::SeqCst);
+            pace(self.hwnd);
+            // The first frame goes now: the pacing thread waits for the screen to be
+            // composed, and on a still screen that may not happen until something is drawn.
+            if !FRAME_QUEUED.swap(true, Ordering::SeqCst) {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    fn stop_animating(&mut self) {
+        self.clock = None;
+        ANIMATING.store(false, Ordering::SeqCst);
+    }
+
+    /// One animation frame. False once nothing moves.
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        // A late timer (the window was busy) doesn't make anything jump.
+        let dt = self
+            .clock
+            .map_or(0.0, |last| (now - last).as_secs_f32())
+            .min(0.1);
+        self.clock = Some(now);
+        if let Content::Entry(view) = &self.content {
+            self.scene.aim(view.active, &view.open);
+        }
+        let mut moving = self.scene.step(dt);
+        if self.behind_fade.step(dt, RESIZE_TIME) {
+            moving = true;
+        }
+        if let Some(resize) = &mut self.resize {
+            if resize.step(dt) {
+                moving = true;
+            } else {
+                self.resize = None;
+            }
+        }
+        self.frame.set_opening(self.scene.opening());
+        self.scene.glide.clamp(self.frame.max_scroll());
+        if moving && !self.keyboard {
+            self.follow_mouse();
+        }
+        let badge = self.badge.as_ref().is_some_and(|(_, since)| {
+            self.size_drag.is_some() || since.elapsed().as_secs_f32() < BADGE_HOLD + BADGE_FADE
+        });
+        if !badge {
+            self.badge = None;
+        }
+        moving || self.frame.loading || badge
+    }
+
+    /// A card above the word opens growing upwards from the word's line, so the entry fits
+    /// there as it comes in. Once the entry shows and the reader turns to it (the pointer on
+    /// it, a key), its top edge stays put, as below the word: another part of speech or
+    /// examples change it at the bottom, shrinking upwards (maintainer, 2026-11-26: the head
+    /// and the tabs moved down from under the pointer when it shrank from the top). Growing,
+    /// it goes down over the word's line as far as the work area lets it, as a card below the
+    /// word does; only what doesn't fit there scrolls (the same day: kept above the line it
+    /// stayed as flat as the part of speech it opened on, “太扁了”, and had to be dragged).
+    fn pin_top(&mut self) {
+        if !matches!(self.content, Content::Entry(_)) {
+            return;
+        }
+        if let Some(bottom) = self.rise.take() {
+            self.floor = Some(work_bottom(self.hwnd).unwrap_or(bottom).max(bottom));
+            self.apply_floor();
+        }
+    }
+
+    /// How tall the card would be on its longest part of speech, as far as `MAX_CARD`.
+    /// With every example open (capped there too), so that opening them fits as well.
+    fn tallest(&self) -> Option<f32> {
+        let Content::Entry(view) = &self.content else {
+            return None;
+        };
+        let head = || render::Head {
+            typing: self.typing.as_deref(),
+            query: &self.query,
+            hint: self.ocr_hint.then_some(OCR_HINT),
+        };
+        (0..view.groups.len())
+            .filter_map(|tab| {
+                let mut other = (**view).clone();
+                other.select_tab(tab);
+                other.open_all();
+                render::build(&self.dwrite, &Content::Entry(Box::new(other)), head())
+                    .ok()
+                    .map(|frame| frame.height())
+            })
+            .reduce(f32::max)
+    }
+
+    /// Pinned, a card above the word grows down past the word's line (see `pin_top`), but a
+    /// word near the bottom of the screen leaves little room there. So a card above the word
+    /// opens tall enough that its top sits where its longest part of speech, examples open,
+    /// still fits above the work area's bottom: room left below what it shows only when there
+    /// is no other way (maintainer, 2026-11-26: “太扁了”, but “也不能说最小高度”; then, shown
+    /// that opening examples near the bottom still scrolled, chose to keep room for them
+    /// too: “也预留展开高度”). It keeps that room once
+    /// pinned, until the reader picks another part of speech: from there on it follows what it
+    /// shows, shrinking upwards, the room below its top kept.
+    fn reserve(&mut self) {
+        if let Some(rise) = self.rise {
+            let below = work_bottom(self.hwnd).map_or(0, |bottom| (bottom - rise).max(0));
+            let below = below as f32 / card_px(self.hwnd);
+            self.reserve = self
+                .tallest()
+                .and_then(|tallest| placement::least_above(tallest, below));
+        } else if self.floor.is_none() {
+            self.reserve = None;
+        }
+        self.frame.set_least(self.reserve);
+    }
+
+    /// Tells the layout how tall the card may be under a pinned top edge.
+    fn apply_floor(&mut self) {
+        let limit = self.floor.map(|floor| {
+            let mut bounds = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut bounds);
+            }
+            (floor - bounds.top).max(0) as f32 / card_px(self.hwnd)
+        });
+        self.frame.set_limit(limit);
+        self.scene.glide.clamp(self.frame.max_scroll());
+    }
+
+    /// Draws the card at `scale` from now on; `save` also keeps it for the next start (not
+    /// while dragging, only when the drag ends). The edge by the word stays where it is.
+    fn set_scale(&mut self, scale: f32, save: bool) {
+        let scale = size::settle(scale);
+        let percent = (scale * 100.0).round() as u32;
+        let changed = CARD_PERCENT.swap(percent, Ordering::Relaxed) != percent;
+        if changed {
+            if let Some(target) = &self.target {
+                let dpi = card_dpi(self.hwnd);
+                unsafe { target.SetDpi(dpi, dpi) };
+            }
+            // The room below the word, counted in the card's own pixels, changes with it.
+            self.reserve();
+            self.apply_floor();
+        }
+        if let Ok(layout) = render::badge_layout(&self.dwrite, &size::percent(scale)) {
+            self.badge = Some((layout, Instant::now()));
+        }
+        self.animate();
+        if save && (self.settings.card_scale - scale).abs() > 1e-4 {
+            let mut next = self.settings.clone();
+            next.card_scale = scale;
+            self.save(next);
+        }
+    }
+
+    /// The highlight follows the mouse: the sense under it, none once it moves off them.
+    /// Also when the rows move under a still mouse.
+    fn follow_mouse(&mut self) {
+        let Some((x, y)) = self.mouse else {
+            return;
+        };
+        let sense = self.frame.sense_at(x, y, self.scene.glide.pos);
+        let Content::Entry(view) = &mut self.content else {
+            return;
+        };
+        match sense {
+            Some(index) => {
+                let changed = view.active != Some(index);
+                view.hover(index);
+                self.over_sense = true;
+                if changed {
+                    self.animate();
+                }
+            }
+            None if self.over_sense => {
+                view.leave();
+                self.over_sense = false;
+                self.animate();
+            }
+            None => {}
+        }
     }
 
     /// Scrolls a strip sideways to `to`, as far as it goes.
@@ -411,19 +893,25 @@ impl App {
     }
 
     fn fit(&self) {
-        let scale = window_dpi(self.hwnd) as f32 / 96.0;
+        let scale = card_px(self.hwnd);
         let width = (WIDTH * scale).ceil() as i32;
-        let height = (self.frame.height() * scale).ceil() as i32;
+        let target = self.frame.height();
+        let height = self.resize.map_or(target, |resize| resize.at(target));
+        let height = (height * scale).ceil() as i32;
         unsafe {
+            let mut bounds = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut bounds);
             let (x, y, flags) = match self.rise {
-                Some(bottom) => {
-                    let mut bounds = RECT::default();
-                    let _ = GetWindowRect(self.hwnd, &mut bounds);
-                    (bounds.left, bottom - height, SWP_NOZORDER | SWP_NOACTIVATE)
-                }
+                Some(bottom) => (bounds.left, bottom - height, SWP_NOZORDER | SWP_NOACTIVATE),
                 None => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
             };
-            let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
+            // Animation frames call this too; most of them change nothing.
+            let same = bounds.right - bounds.left == width
+                && bounds.bottom - bounds.top == height
+                && (self.rise.is_none() || bounds.top == y);
+            if !same {
+                let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
+            }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -440,7 +928,7 @@ impl App {
                 // WM_SIZE can arrive while `fit` holds the app, so match the client area here.
                 return target.Resize(&size);
             }
-            let dpi = window_dpi(self.hwnd) as f32;
+            let dpi = card_dpi(self.hwnd);
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: if flag("--gpu") {
                     D2D1_RENDER_TARGET_TYPE_DEFAULT
@@ -466,13 +954,37 @@ impl App {
             };
             let target = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             self.text_params = if self.glass {
-                glass_text_params(&self.dwrite, dpi)
+                glass_text_params(&self.dwrite, window_dpi(self.hwnd) as f32)
             } else {
                 None
             };
             self.target = Some(target);
         }
         Ok(())
+    }
+
+    /// `behind` placed on the card: the cells stay where they were on the screen while the
+    /// card's top edge moves (growing, resizing).
+    fn behind_params(&self) -> Option<render::Behind<'_>> {
+        let backdrop = self.backdrop.as_ref()?;
+        if !self.glass || self.behind.is_empty() {
+            return None;
+        }
+        let mut origin = POINT::default();
+        if !unsafe { ClientToScreen(self.hwnd, &mut origin) }.as_bool() {
+            return None;
+        }
+        let px = card_px(self.hwnd);
+        Some(render::Behind {
+            cells: &self.behind,
+            cols: backdrop.cols,
+            at: (
+                (backdrop.left - origin.x) as f32 / px,
+                (backdrop.top - origin.y) as f32 / px,
+            ),
+            cell: backdrop.cell as f32 / px,
+            strength: self.behind_fade.value,
+        })
     }
 
     fn paint(&mut self) -> Result<()> {
@@ -484,12 +996,43 @@ impl App {
             glass: self.glass,
             text: self.text_params.as_ref(),
             frame: &self.frame,
-            scroll: self.scroll,
+            scroll: self.scene.glide.pos,
             mouse: self.mouse,
-            lift: self.hover.map_or(1.0, |(_, since)| {
-                since.elapsed().as_secs_f32() / LIFT_TIME.as_secs_f32()
+            tints: &self
+                .scene
+                .tint
+                .iter()
+                .map(|fade| fade.value)
+                .collect::<Vec<_>>(),
+            dims: &self
+                .scene
+                .dim
+                .iter()
+                .map(|fade| fade.value)
+                .collect::<Vec<_>>(),
+            glow: self.scene.glow.value,
+            edge: self.scene.edge.map(|(edge, fade, _)| (edge, fade.value)),
+            pulse: if self.frame.loading {
+                let turns = self.loading_since.elapsed().as_secs_f32() / PULSE;
+                0.5 + 0.5 * (turns * std::f32::consts::TAU).cos()
+            } else {
+                1.0
+            },
+            badge: self.badge.as_ref().map(|(layout, since)| {
+                let held = since.elapsed().as_secs_f32() - BADGE_HOLD;
+                let strength = if self.size_drag.is_some() {
+                    1.0
+                } else {
+                    (1.0 - held.max(0.0) / BADGE_FADE).clamp(0.0, 1.0)
+                };
+                (
+                    layout,
+                    strength,
+                    CARD_PERCENT.load(Ordering::Relaxed) == 100,
+                )
             }),
-            keyboard: self.keyboard,
+            behind: self.behind_params(),
+            glow_colour: self.glow_colour,
         });
         if let Err(error) = drawn {
             if error.code() != D2DERR_RECREATE_TARGET {
@@ -509,11 +1052,20 @@ impl App {
 
     fn show_failure(&mut self, failure: FailureView) {
         self.content = Content::Failure(failure);
-        self.scroll = 0.0;
+        self.restart();
         self.rebuild();
     }
 
     fn submit(&mut self, refresh: bool) {
+        // A word hover lookup read (`macOS/Windows`, `e.g.`) is asked for again as it is.
+        if self
+            .hover_words
+            .as_ref()
+            .is_some_and(|words| words.contains(&self.query))
+        {
+            self.fetch(refresh, vec![self.query.clone()]);
+            return;
+        }
         self.look_up(refresh, false);
     }
 
@@ -521,8 +1073,25 @@ impl App {
     /// neighbours; if the dictionary lacks it, its fallbacks are tried. Typed words are
     /// looked up as typed.
     fn look_up(&mut self, refresh: bool, selected: bool) {
+        self.ocr_hint = false;
+        self.hover_words = None;
         let Some(word) = selected_word(&self.query) else {
+            // What was typed stays in place to be corrected.
+            self.typing = Some(self.query.clone());
             self.show_failure(FailureView::invalid_input());
+            return;
+        };
+        let mut words = vec![word.clone()];
+        if selected {
+            words.extend(fallback_words(&word));
+        }
+        self.fetch(refresh, words);
+    }
+
+    /// Asks the dictionary for `words` in turn; the card shows the first it has.
+    fn fetch(&mut self, refresh: bool, words: Vec<String>) {
+        self.ocr_hint = false;
+        let Some(word) = words.first().cloned() else {
             return;
         };
         if let Some(task) = self.task.take() {
@@ -534,15 +1103,13 @@ impl App {
         let serial = self.serial;
         self.last_word = word.clone();
         self.content = Content::Loading;
-        self.scroll = 0.0;
+        self.loading_since = Instant::now();
+        self.restart();
         self.rebuild();
+        self.animate();
         let (runtime, service) = runtime();
         let service = service.clone();
         let hwnd = self.hwnd.0 as isize;
-        let mut words = vec![word.clone()];
-        if selected {
-            words.extend(fallback_words(&word));
-        }
         self.task = Some(runtime.spawn(async move {
             let (word, result) = service.lookup_selection(words, refresh).await;
             *ANSWER.lock().unwrap() = Some((serial, word, result));
@@ -560,7 +1127,6 @@ impl App {
             return;
         }
         self.task = None;
-        self.scroll = 0.0;
         // A fallback was found: the box shows what was looked up, and Retry asks for it.
         if word != self.last_word {
             self.query = word.clone();
@@ -568,9 +1134,33 @@ impl App {
         }
         self.content = match result {
             Ok(entry) => Content::Entry(Box::new(EntryView::new(entry))),
-            Err(error) => Content::Failure(FailureView::from_error(&error, &word)),
+            Err(error) => Content::Failure(failure_view(&error, &word)),
         };
+        self.restart();
         self.rebuild();
+    }
+
+    /// The person got through Cambridge's check: the word they were stopped on comes back,
+    /// looked up again, where the card was. Nothing if they have moved on to another word.
+    fn verified(&mut self) {
+        let Content::Failure(failure) = &self.content else {
+            return;
+        };
+        if failure.verify == Verify::Off || failure.word != self.last_word {
+            return;
+        }
+        self.query = self.last_word.clone();
+        self.show();
+        self.submit(true);
+    }
+
+    /// Verification ended without a pass: the button is offered again as it was.
+    fn verify_ended(&mut self) {
+        if let Content::Failure(failure) = &mut self.content {
+            if failure.verify == Verify::Waiting {
+                failure.verify = Verify::Offer;
+            }
+        }
     }
 
     /// Stops loading or playing. The views keep any failure so it stays visible.
@@ -690,33 +1280,15 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Sound(index) => self.toggle_sound(index),
-            Action::OpenSettings => self.open_settings(),
-            Action::Licenses => open_licenses(),
-            Action::Settings(row, change) => {
-                if let Some(page) = &mut self.page {
-                    // A click elsewhere while recording leaves the old shortcut in place.
-                    if page.recording {
-                        self.stop_recording();
-                    }
-                }
-                if let Some(page) = &mut self.page {
-                    page.row = row;
-                }
-                self.change(change);
-            }
-            Action::Pin => {
-                self.pinned = !self.pinned;
-                if let Some(bridge) = &self.bridge {
-                    bridge.pinned.store(self.pinned, Ordering::SeqCst);
-                }
-                self.rebuild();
-            }
             Action::Tab(tab) => {
                 // The readings change with the tab, so whatever plays belongs to the old one.
                 self.stop_sound();
+                if self.floor.is_some() {
+                    self.reserve = None;
+                }
                 if let Content::Entry(view) = &mut self.content {
                     view.select_tab(tab);
-                    self.scroll = 0.0;
+                    self.restart();
                     self.rebuild();
                     self.reveal_tab();
                 }
@@ -724,8 +1296,8 @@ impl App {
             Action::Sense(index) => {
                 if let Content::Entry(view) = &mut self.content {
                     view.click_sense(index);
-                    self.rebuild();
-                    self.scroll = self.frame.scroll_to_selected(self.scroll);
+                    self.reveal(index);
+                    self.animate();
                 }
             }
             Action::Suggestion(word) => {
@@ -735,6 +1307,27 @@ impl App {
             Action::Retry => {
                 self.query = self.last_word.clone();
                 self.submit(true);
+            }
+            Action::Verify => {
+                if let Content::Failure(failure) = &mut self.content {
+                    failure.verify = Verify::Waiting;
+                }
+                verify::dispatch(verify::Event::Verify);
+            }
+            Action::AddLanguage => {
+                if allowed_settings(LANGUAGE_SETTINGS) {
+                    unsafe {
+                        ShellExecuteW(
+                            None,
+                            w!("open"),
+                            &HSTRING::from(LANGUAGE_SETTINGS),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+                self.hide();
             }
             Action::Open(url) => {
                 if allowed_link(&url) {
@@ -754,26 +1347,51 @@ impl App {
     }
 
     fn key(&mut self, key: u16) {
-        if let Some(page) = &self.page {
-            if page.recording {
-                self.record_key(key);
-            } else {
-                self.settings_key(key);
-            }
-            return;
-        }
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        if ctrl && key == VK_OEM_COMMA.0 {
-            self.open_settings();
-        } else if key == VK_RETURN.0 {
-            self.submit(false);
+        self.pin_top();
+        let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        if ctrl && (key == 0x30 || key == VK_NUMPAD0.0) {
+            // Back to 100% (PRD 2.4 “卡片大小”).
+            self.set_scale(size::DEFAULT, true);
         } else if key == VK_ESCAPE.0 {
-            self.hide();
+            // Typing over a word gives the word back; otherwise Esc puts the card away.
+            let word = match &self.content {
+                Content::Entry(_) | Content::Loading => true,
+                Content::Failure(failure) => !failure.word.is_empty(),
+                Content::Empty => false,
+            };
+            if self.typing.is_some() && word {
+                self.typing = None;
+                self.rebuild();
+            } else {
+                self.hide();
+            }
+        } else if key == VK_RETURN.0 {
+            match self.typing.take() {
+                Some(typed) if !typed.trim().is_empty() => {
+                    self.query = typed;
+                    self.submit(false);
+                }
+                // Nothing typed yet: nothing to look up.
+                Some(typed) => self.typing = Some(typed),
+                None => match &mut self.content {
+                    Content::Entry(view) => {
+                        view.toggle_current();
+                        if let Some(index) = view.active {
+                            self.reveal(index);
+                        }
+                        self.animate();
+                    }
+                    _ => self.submit(false),
+                },
+            }
         } else if ctrl && key == u16::from(b'V') {
             self.paste();
         } else if ctrl && key == VK_BACK.0 {
-            self.query.clear();
-            self.rebuild();
+            if let Some(typed) = &mut self.typing {
+                typed.clear();
+                self.rebuild();
+            }
         } else if ctrl && key == u16::from(b'P') {
             let next = match &self.content {
                 Content::Entry(view) => view.next_sound(),
@@ -790,9 +1408,12 @@ impl App {
         } else if key == VK_TAB.0 {
             // The readings change with the tab, so whatever plays belongs to the old one.
             self.stop_sound();
+            if self.floor.is_some() {
+                self.reserve = None;
+            }
             if let Content::Entry(view) = &mut self.content {
-                view.next_tab();
-                self.scroll = 0.0;
+                view.next_tab(shift);
+                self.restart();
                 self.rebuild();
                 self.reveal_tab();
             }
@@ -804,8 +1425,11 @@ impl App {
             } else {
                 return;
             }
-            self.rebuild();
-            self.scroll = self.frame.scroll_to_selected(self.scroll);
+            self.keyboard = true;
+            if let Some(index) = view.active {
+                self.reveal(index);
+            }
+            self.animate();
         }
     }
 
@@ -814,27 +1438,10 @@ impl App {
             return;
         };
         let line = text.lines().next().unwrap_or("").trim();
-        self.query.extend(line.chars().take(100));
+        let typed = self.typing.get_or_insert_with(String::new);
+        let room = 100usize.saturating_sub(typed.chars().count());
+        typed.extend(line.chars().take(room));
         self.rebuild();
-    }
-
-    /// After ↑↓ or Tab the selected row floats up, so the keyboard shows where it is without
-    /// a mark of its own; it pops again whenever it lands on another row.
-    fn keyboard_moved(&mut self, key: u16) {
-        if ![VK_UP.0, VK_DOWN.0, VK_TAB.0].contains(&key) {
-            return;
-        }
-        self.keyboard = true;
-        let top = self.frame.selected_top().map(|top| top as i32);
-        if top != self.hover.map(|(row, _)| row) {
-            self.hover = top.map(|row| (row, Instant::now()));
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), LIFT_TIMER, 15, None);
-            }
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
     }
 
     /// Hiding gives everything back: no render target, no layouts, trimmed working set.
@@ -848,25 +1455,22 @@ impl App {
     }
 
     /// The right-click menu for the point `at` (screen pixels), or for the selected row
-    /// when it came from the keyboard. Empty on the settings page.
+    /// when it came from the keyboard. Settings open from the tray only (2026-11-27).
     fn context_menu(&self, at: Option<POINT>) -> Vec<(String, Option<Pick>)> {
-        if self.page.is_some() {
-            return Vec::new();
-        }
         let mut items: Vec<(String, Option<Pick>)> = Vec::new();
         let mut source = None;
         if let Content::Entry(view) = &self.content {
             let word = view.entry.word.clone();
             items.push((format!("复制“{word}”"), Some(Pick::Copy(word))));
             let row = match at {
-                None => Some(view.selected),
+                None => view.active,
                 Some(mut point) => unsafe {
                     let _ = ScreenToClient(self.hwnd, &mut point);
-                    let scale = window_dpi(self.hwnd) as f32 / 96.0;
+                    let scale = card_px(self.hwnd);
                     match self.frame.hit(
                         point.x as f32 / scale,
                         point.y as f32 / scale,
-                        self.scroll,
+                        self.scene.glide.pos,
                     ) {
                         Some(Action::Sense(index)) => Some(index),
                         _ => None,
@@ -890,7 +1494,20 @@ impl App {
         if !items.is_empty() {
             items.push((String::new(), None));
         }
-        items.push(("设置\tCtrl+,".into(), Some(Pick::Settings)));
+        // A fixed card stays when the focus moves on or another word is selected.
+        items.push((
+            if self.pinned {
+                "取消固定"
+            } else {
+                "固定卡片"
+            }
+            .into(),
+            Some(Pick::Pin),
+        ));
+        // Only when it is not at 100%: back to the default size in one go.
+        if CARD_PERCENT.load(Ordering::Relaxed) != 100 {
+            items.push(("恢复默认大小\tCtrl+0".into(), Some(Pick::DefaultSize)));
+        }
         items
     }
 
@@ -900,7 +1517,19 @@ impl App {
                 write_clipboard_text(self.hwnd, &text);
             }
             Pick::Open(url) => self.act(Action::Open(url)),
-            Pick::Settings => self.open_settings(),
+            Pick::DefaultSize => self.set_scale(size::DEFAULT, true),
+            Pick::Pin => {
+                self.pinned = !self.pinned;
+                // A pinned card stays whatever the reader does elsewhere.
+                self.guard = if self.pinned {
+                    None
+                } else {
+                    dismiss_guard::start(self.hwnd, None)
+                };
+                if let Some(bridge) = &self.bridge {
+                    bridge.pinned.store(self.pinned, Ordering::SeqCst);
+                }
+            }
         }
     }
 
@@ -913,8 +1542,6 @@ impl App {
             .is_some_and(|path| settings::save(path, &next).is_ok());
         if saved {
             self.settings = next;
-        } else if let Some(page) = &mut self.page {
-            page.notice = Some("设置未能保存，请稍后再试。".into());
         }
         saved
     }
@@ -925,6 +1552,7 @@ impl App {
         let mut next = self.settings.clone();
         next.enabled = !next.enabled;
         if self.save(next) {
+            self.forget_dot();
             if let Some(bridge) = &self.bridge {
                 bridge
                     .enabled
@@ -955,181 +1583,162 @@ impl App {
     /// Another program may hold the saved shortcut; say so where it can be seen.
     fn report_blocked_hotkey(&self) {
         if let Some(hotkey) = self.tray_status().blocked_hotkey {
+            // Windows already names the app above the title (2026-11-27 final design).
             tray::warn(
                 self.hwnd,
                 self.tray_status(),
-                "WordSide 的快捷键不可用",
-                &format!("{hotkey} 已被其他程序占用（比如截图工具）。点这里换一个组合，也可以先左键点托盘图标查词。"),
+                "快捷键不可用",
+                &format!(
+                    "{} 已被其他程序占用。点这里换一个。",
+                    crate::settings_page::spaced(hotkey)
+                ),
             );
         }
     }
 
-    fn set_theme(&mut self, theme: &str) {
+    /// What the settings page shows of the app.
+    fn snapshot(&self) -> panel::Snapshot {
+        let hotkey = self.settings.lookup_hotkey.clone();
+        panel::Snapshot {
+            enabled: self.settings.enabled,
+            blocked: !hotkey.is_empty() && !self.hotkey_active(),
+            hotkey,
+            appearance: self.settings.appearance(),
+            shade: match self.choice {
+                Appearance::Light => Some(false),
+                Appearance::Dark => Some(true),
+                Appearance::Auto => None,
+            },
+        }
+    }
+
+    /// 外观 on the settings page: saved, and an open card changes with it.
+    fn set_appearance(&mut self, appearance: Appearance) {
         let mut next = self.settings.clone();
-        next.theme = theme.to_owned();
-        if self.save(next) {
-            self.choice = match theme {
-                "light" => ThemeChoice::Light,
-                "dark" => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
-            };
+        next.theme = appearance.setting().into();
+        if self.save(next) && !self.forced {
+            self.choice = appearance;
             self.refresh_theme();
-        }
-    }
-
-    fn open_settings(&mut self) {
-        let notice = self
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.hotkeys.status().error)
-            .filter(|_| !self.settings.lookup_hotkey.is_empty())
-            .map(|error| shortcut_notice(&error).to_owned());
-        self.page = Some(SettingsView {
-            notice,
-            ..Default::default()
-        });
-        self.scroll = 0.0;
-        self.rebuild();
-    }
-
-    fn close_settings(&mut self) {
-        if self.page.as_ref().is_some_and(|page| page.recording) {
-            self.stop_recording();
-        }
-        self.page = None;
-        self.scroll = 0.0;
-        self.rebuild();
-    }
-
-    fn change(&mut self, change: SettingsChange) {
-        match change {
-            SettingsChange::Nothing => {}
-            SettingsChange::Close => self.close_settings(),
-            SettingsChange::ToggleAuto => self.toggle_auto(),
-            SettingsChange::Theme(theme) => self.set_theme(theme),
-            SettingsChange::StopRecording => self.stop_recording(),
-            SettingsChange::Record => {
-                if let Some(page) = &mut self.page {
-                    page.recording = true;
-                    page.notice = None;
-                }
-            }
-        }
-        if self.page.is_some() {
             self.rebuild();
+            invalidate(self.hwnd);
         }
-    }
-
-    fn stop_recording(&mut self) {
-        if let Some(page) = &mut self.page {
-            page.recording = false;
-        }
-        // The tooltip stops naming a blocked shortcut once a working one is saved.
-        tray::update(self.hwnd, self.tray_status());
     }
 
     /// Registers `text` and saves it as one transaction, as 0.2.0 does: prepared on the
     /// capture thread, saved, then committed; a failed save rolls the registration back.
-    fn apply_hotkey(&mut self, text: String) -> Option<String> {
-        let parsed = match shortcut::parse(&text) {
-            Ok(parsed) => parsed,
-            Err(error) => return Some(shortcut_notice(&error).into()),
-        };
+    /// Empty turns the shortcut off.
+    fn apply_hotkey(&mut self, text: String) -> std::result::Result<(), Reason> {
+        let parsed = shortcut::parse(&text).map_err(|error| Reason::from_error(&error))?;
         let Some(bridge) = self.bridge.clone() else {
-            return Some(shortcut_notice("未响应").into());
+            return Err(Reason::NotSaved);
         };
-        let prepared = match bridge.hotkeys.prepare(parsed) {
-            Ok(prepared) => prepared,
-            Err(error) => return Some(shortcut_notice(&error).into()),
-        };
+        let prepared = bridge
+            .hotkeys
+            .prepare(parsed)
+            .map_err(|error| Reason::from_error(&error))?;
         let mut next = self.settings.clone();
         next.lookup_hotkey = text;
         if !self.save(next) {
             // Dropping the prepared registration puts the old shortcut back.
-            return Some("快捷键未能保存，请稍后再试。".into());
+            return Err(Reason::NotSaved);
         }
         let committed = prepared.commit();
         bridge.capture_epoch.fetch_add(1, Ordering::SeqCst);
-        committed.err().map(|error| shortcut_notice(&error).into())
+        // The tooltip stops naming a blocked shortcut once a working one is saved.
+        tray::update(self.hwnd, self.tray_status());
+        committed.map_err(|error| Reason::from_error(&error))
     }
 
-    /// A key while recording. The new shortcut replaces the old one only once it is both
-    /// registered and saved; otherwise the old one stays and the reason shows.
-    fn record_key(&mut self, key: u16) {
-        let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
-        let (ctrl, alt, shift) = (down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT));
-        let text = if key == VK_ESCAPE.0 {
-            self.stop_recording();
-            self.rebuild();
-            return;
-        } else if key == VK_BACK.0 && !ctrl && !alt && !shift {
-            String::new()
-        } else {
-            let Some(combo) = pressed_combo(ctrl, alt, shift, key) else {
-                return;
-            };
-            match shortcut::parse(&combo) {
-                Ok(Some(hotkey)) => hotkey.text,
-                Ok(None) => String::new(),
-                Err(error) => {
-                    if let Some(page) = &mut self.page {
-                        page.notice = Some(shortcut_notice(&error).to_owned());
-                    }
-                    self.rebuild();
-                    return;
-                }
+    /// Reads what is behind the card before it shows: `region` (screen pixels: left, top,
+    /// right, bottom) is everywhere it can reach without being dragged, `card` where it opens,
+    /// `scale` its pixels per unit. A card already showing would read itself, so it keeps
+    /// what it read before, fading that out if it has moved.
+    fn look_behind(
+        &mut self,
+        region: (i32, i32, i32, i32),
+        card: (i32, i32, i32, i32),
+        scale: f32,
+    ) {
+        if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            let mut now = RECT::default();
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut now) };
+            if (now.left, now.top) != (card.0, card.1) {
+                self.behind_fade.target = 0.0;
+                self.animate();
             }
-        };
-        let notice = self.apply_hotkey(text);
-        self.stop_recording();
-        if let Some(page) = &mut self.page {
-            page.notice = notice;
-        }
-        self.rebuild();
-    }
-
-    fn settings_key(&mut self, key: u16) {
-        let key = match VIRTUAL_KEY(key) {
-            VK_UP => SettingsKey::Up,
-            VK_DOWN => SettingsKey::Down,
-            VK_LEFT => SettingsKey::Left,
-            VK_RIGHT => SettingsKey::Right,
-            VK_RETURN | VK_SPACE => SettingsKey::Enter,
-            VK_ESCAPE => SettingsKey::Escape,
-            _ => return,
-        };
-        let theme = self.settings.theme.clone();
-        let Some(page) = &mut self.page else {
             return;
-        };
-        let change = page.key(key, &theme);
-        self.change(change);
-        self.rebuild();
+        }
+        let cell = (backdrop::CELL * scale).round() as i32;
+        self.backdrop = unsafe { grab(region, cell) };
+        self.beneath = self
+            .backdrop
+            .as_ref()
+            .map_or_else(Vec::new, |backdrop| backdrop.under(card));
+        self.backdrop_dark = backdrop::dark(&self.beneath);
+        self.behind_fade = Fade::at(1.0);
+        self.refresh_theme();
     }
 
     fn show(&mut self) {
         self.rise = None;
+        self.floor = None;
+        let blank = match &self.content {
+            Content::Empty => true,
+            Content::Failure(failure) => failure.word.is_empty(),
+            _ => false,
+        };
+        if blank && self.typing.is_none() {
+            self.typing = Some(String::new());
+        }
         self.rebuild();
         self.fit();
         unsafe {
+            // Where it was last: it may grow right and down to its largest size from there.
+            let mut card = RECT::default();
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(self.hwnd, &mut card).is_ok()
+                && GetMonitorInfoW(monitor, &mut info).as_bool()
+            {
+                let dpi = window_dpi(self.hwnd) as f32 / 96.0;
+                let (wide, tall) = largest(dpi);
+                let screen = info.rcMonitor;
+                let region = (
+                    card.left.max(screen.left),
+                    card.top.max(screen.top),
+                    (card.left + wide).min(screen.right),
+                    (card.top + tall).min(screen.bottom),
+                );
+                let at = (card.left, card.top, card.right, card.bottom);
+                self.look_behind(region, at, dpi * card_scale());
+            }
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        // Opened from the tray or the shortcut with nothing selected: no source window.
+        self.guard = None;
+        self.guard = (!self.pinned)
+            .then(|| dismiss_guard::start(self.hwnd, None))
+            .flatten();
     }
 
     /// Puts the card beside a selection at `point` (screen pixels) and shows it without
     /// taking the focus, so typing and selecting go on where they were. A pinned card stays.
-    fn show_near(&mut self, point: (i32, i32)) {
+    fn show_near(&mut self, anchor: Anchor) {
+        let point = anchor.point;
         self.rebuild();
         if !self.pinned {
             unsafe {
-                let monitor = MonitorFromPoint(
-                    POINT {
-                        x: point.0,
-                        y: point.1,
-                    },
-                    MONITOR_DEFAULTTONEAREST,
-                );
+                // The monitor of what the card goes under: the field or the word when known
+                // (the pointer may be on another monitor after a keyboard selection).
+                let at = anchor.field.or(anchor.word).map_or(point, |rect| {
+                    ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+                });
+                let monitor =
+                    MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -1137,20 +1746,40 @@ impl App {
                 if GetMonitorInfoW(monitor, &mut info).as_bool() {
                     let (mut dpi, mut unused) = (96, 96);
                     let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
-                    let scale = dpi as f32 / 96.0;
+                    let scale = dpi as f32 / 96.0 * card_scale();
                     // Room for the card at its tallest, so a long entry fits where it lands.
                     let (width, height) = (
                         (WIDTH * scale).ceil() as i32,
                         (render::MAX_CARD * scale).ceil() as i32,
                     );
                     let work = info.rcWork;
-                    let (x, y) = capture::place(
-                        point.0,
-                        point.1,
-                        width,
-                        height,
+                    let placed = placement::place(
+                        &anchor,
+                        (width, height),
                         (work.left, work.top, work.right, work.bottom),
+                        scale,
                     );
+                    let (x, y) = (placed.x, placed.y);
+                    // Above the line, the card grows upwards from its bottom edge until the
+                    // reader turns to it (`pin_top`).
+                    let rise = placed.above.then_some(y + height);
+                    // Everywhere the card can reach without being dragged: right and away from
+                    // the word to its largest size, and above the word down to the work
+                    // area's bottom too, where it grows once the reader turns to it. Read
+                    // before the card moves, so a card already showing knows it has.
+                    let (wide, tall) = largest(dpi as f32 / 96.0);
+                    let (top, bottom) = match rise {
+                        Some(rise) => (rise - tall, work.bottom),
+                        None => (y, y + tall),
+                    };
+                    let screen = info.rcMonitor;
+                    let region = (
+                        x.max(screen.left),
+                        top.max(screen.top),
+                        (x + wide).min(screen.right),
+                        bottom.min(screen.bottom),
+                    );
+                    self.look_behind(region, (x, y, x + width, y + height), scale);
                     let _ = SetWindowPos(
                         self.hwnd,
                         None,
@@ -1160,31 +1789,196 @@ impl App {
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    self.rise = (y < point.1).then_some(y + height);
+                    self.floor = None;
+                    self.rise = rise;
+                    self.reserve();
                 }
             }
         }
         self.fit();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            // Back on top of the topmost windows, as hover lookup's windows, the dot and the
+            // settings page come up: one shown since the card was made (the Snipping Tool's,
+            // 12-01) would otherwise cover it, and a click on a word showed nothing.
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        note_timing(|| format!("card: shown, on top {}", self.on_top()));
+        // The word came from the window in front, which keeps the focus.
+        let source = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(source, Some(&mut process)) };
+        let source = (process != 0 && process != std::process::id()).then_some(source);
+        self.guard = None;
+        self.guard = (!self.pinned && !hover_view::active())
+            .then(|| dismiss_guard::start(self.hwnd, source))
+            .flatten();
+    }
+
+    /// For the timing log: no other program's window, shown and not cloaked, lies above the
+    /// card and over it.
+    fn on_top(&self) -> bool {
+        unsafe {
+            let mut card = RECT::default();
+            if GetWindowRect(self.hwnd, &mut card).is_err() {
+                return true;
+            }
+            let mut above = GetWindow(self.hwnd, GW_HWNDPREV);
+            while let Ok(window) = above {
+                if window.is_invalid() {
+                    break;
+                }
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    window,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    size_of::<u32>() as u32,
+                );
+                let mut rect = RECT::default();
+                let mut over = RECT::default();
+                if process != std::process::id()
+                    && IsWindowVisible(window).as_bool()
+                    && cloaked == 0
+                    && GetWindowRect(window, &mut rect).is_ok()
+                    && IntersectRect(&mut over, &rect, &card).as_bool()
+                {
+                    return false;
+                }
+                above = GetWindow(window, GW_HWNDPREV);
+            }
+            true
         }
     }
 
     /// Hides without telling the capture thread; `hide` also retires captures in flight.
     fn put_away(&mut self) {
-        if self.page.is_some() {
-            self.close_settings();
-        }
+        self.guard = None;
+        self.ocr_hint = false;
+        hover_view::card(false);
+        self.floor = None;
         self.stop_sound();
         // A hidden card plays nothing, so its audio stream closes now.
         self.speaker = None;
+        self.stop_animating();
+        self.typing = None;
+        self.scene = Scene::default();
+        // Shown again, the card starts with nothing highlighted, as a new one does.
+        if let Content::Entry(view) = &mut self.content {
+            view.leave();
+        }
         self.mouse = None;
+        self.over_sense = false;
         self.rise = None;
         self.target = None;
         self.frame = Frame::default();
+        // What was behind it goes with it; the next card reads its own.
+        self.backdrop = None;
+        self.beneath = Vec::new();
+        self.backdrop_dark = None;
+        self.behind = Vec::new();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
+impl App {
+    /// The typing card at the pointer (right 14, down 22, as a card without a word's place),
+    /// taking the keyboard, starting with `typed`.
+    fn type_at(&mut self, typed: String) {
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        self.query.clear();
+        self.content = Content::Empty;
+        self.typing = Some(typed);
+        self.show_near(Anchor::new((at.x, at.y), None));
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        hover_view::card(true);
+    }
+
+    /// The shortcut's own key (without its modifiers), left alone while still down.
+    fn held_key(&self) -> Option<u32> {
+        shortcut::parse(&self.settings.lookup_hotkey)
+            .ok()
+            .flatten()
+            .map(|hotkey| hotkey.key)
+    }
+
+    /// What hover lookup asked for.
+    fn hover_acts(&mut self) {
+        for act in hover_view::take() {
+            match act {
+                hover_view::Act::Open(found) => {
+                    // Hover lookup acted first: what the shortcut's capture brings goes.
+                    self.shortcut.void();
+                    let r = found.rect;
+                    self.forget_dot();
+                    // As hover lookup read it, never through the selection's rule again
+                    // (a bug since round 2: `macOS/Windows` said the input was invalid).
+                    let words = hover::queries(&found);
+                    // The first asked for: digits between letters already letters.
+                    self.query = words[0].clone();
+                    self.typing = None;
+                    self.fetch(false, words.clone());
+                    self.hover_words = Some(words);
+                    let centre = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    self.show_near(Anchor {
+                        point: centre,
+                        word: Some(r),
+                        field: None,
+                    });
+                    hover_view::card(true);
+                }
+                hover_view::Act::CloseCard => {
+                    if !self.pinned && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                        self.hide();
+                    }
+                    // A pinned card stays, but hover lookup goes on as if it had gone.
+                    hover_view::card(false);
+                }
+                hover_view::Act::Type(letter) => {
+                    self.shortcut.void();
+                    self.ocr_hint = false;
+                    self.type_at(letter.to_string());
+                }
+                hover_view::Act::Exited => {
+                    self.shortcut.void();
+                    hover_view::exit();
+                }
+            }
+        }
+    }
+
+    fn forget_dot(&mut self) {
+        if self.dot.take().is_some() {
+            dot::hide();
+        }
+    }
+
+    /// The dot was hovered or pressed: the card opens for its word, as if read with
+    /// automatic lookup on (a pinned card takes the new word).
+    fn open_dot(&mut self) {
+        if let Some((word, anchor)) = self.dot.take() {
+            self.query = word;
+            self.typing = None;
+            self.look_up(false, true);
+            self.show_near(anchor);
         }
     }
 }
@@ -1193,34 +1987,117 @@ impl App {
 impl Card for App {
     /// As 0.2.0: an unpinned card makes way for the new capture. The capture itself is not
     /// retired, so this must not touch the epoch.
-    fn capture_started(&mut self, _manual: bool) {
+    fn capture_started(&mut self, manual: bool) {
+        // Another selection, or the shortcut: the dot of the last word goes.
+        self.forget_dot();
+        // Hover lookup already acted on this press (a card, typing), or it was the press
+        // that ended hover lookup: what the card shows stays.
+        if !self.shortcut.started(manual) {
+            return;
+        }
         if !self.pinned && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             self.put_away();
         }
     }
 
-    fn captured(&mut self, word: &str, point: (i32, i32), _manual: bool) {
-        if self.page.is_some() {
-            self.close_settings();
+    fn captured(&mut self, word: &str, anchor: Anchor, _source: SourceApp, manual: bool) {
+        match self.shortcut.result(manual, None) {
+            hover::Answer::Drop | hover::Answer::Stay => return,
+            // A selection after all: the hover pointer fades and its card comes, as ever.
+            hover::Answer::ExitAndShow => hover_view::exit_fading(),
+            hover::Answer::Show => {}
         }
+        // Automatic lookup off (先读, A1): the word waits behind the dot.
+        if !manual && !self.settings.enabled {
+            // Where the dot's place came from: the word's rectangle, or only the release.
+            note_timing(|| {
+                match anchor.word {
+                Some(r) => format!(
+                    "dot: word {}x{} px, release {} from its left, {} from its right, {} below its top",
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    anchor.point.0 - r.left,
+                    r.right - anchor.point.0,
+                    anchor.point.1 - r.top
+                ),
+                None => "dot: no word place, by the release".to_string(),
+            }
+            });
+            dot::show(anchor.word, anchor.point, self.choice);
+            self.dot = Some((word.to_owned(), anchor));
+            return;
+        }
+        self.forget_dot();
         self.query = word.to_owned();
+        self.typing = None;
         self.look_up(false, true);
-        self.show_near(point);
+        self.show_near(anchor);
+        if let Some(pressed) = self.pressed_at.take().filter(|_| manual) {
+            note_timing(|| format!("card: press->card {:.1} ms", ms(pressed, Instant::now())));
+        }
     }
 
     fn capture_failed(&mut self, code: &str, point: (i32, i32), manual: bool) {
-        if self.page.is_some() {
-            self.close_settings();
+        match self.shortcut.result(manual, Some(code)) {
+            // Nothing selected: hover lookup, going since the press, goes on.
+            hover::Answer::Drop | hover::Answer::Stay => return,
+            // A protected box or an error: out of hover lookup, and its notice.
+            hover::Answer::ExitAndShow => hover_view::exit_fading(),
+            hover::Answer::Show => {}
         }
-        self.query.clear();
-        // The shortcut with nothing selected opens the card for typing, like the tray does.
-        if manual && code == "no_selection" {
-            self.content = Content::Empty;
-            self.show();
+        // With automatic lookup off, only words get a dot; nothing read shows nothing.
+        if !manual && !self.settings.enabled {
             return;
         }
+        // The shortcut with nothing to read, and no hover lookup at the press (no English
+        // OCR when last asked): ask again, since it may have been added since.
+        if manual && hover::enters(code) && !hover_view::active() {
+            self.forget_dot();
+            let ready = ocr::available();
+            OCR_READY.store(ready, Ordering::SeqCst);
+            if ready {
+                let card = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+                hover_view::enter(card, self.held_key());
+            } else {
+                // No English OCR: the typing card at the pointer, saying why.
+                self.ocr_hint = true;
+                self.type_at(String::new());
+            }
+            return;
+        }
+        self.query.clear();
+        // Nothing was read, so the word's place is ready for typing one.
+        self.typing = Some(String::new());
         self.show_failure(FailureView::capture(code));
-        self.show_near(point);
+        self.show_near(Anchor::new(point, None));
+    }
+
+    /// The shortcut went down (round 2): hover lookup starts now, before its capture has
+    /// read anything; pressed while hovering, hover lookup ends now.
+    fn shortcut_pressed(&mut self, pressed: Instant) {
+        let heard = Instant::now();
+        match self
+            .shortcut
+            .pressed(hover_view::active(), OCR_READY.load(Ordering::SeqCst))
+        {
+            hover::Press::Exit => hover_view::exit(),
+            hover::Press::Enter => {
+                self.forget_dot();
+                let card = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+                if let Some(drawn) = hover_view::enter(card, self.held_key()) {
+                    note_timing(|| {
+                        format!(
+                            "ring: press->app {:.1} ms, app->ring {:.1} ms, total {:.1} ms",
+                            ms(pressed, heard),
+                            ms(heard, drawn),
+                            ms(pressed, drawn)
+                        )
+                    });
+                }
+            }
+            hover::Press::Wait => {}
+        }
+        self.pressed_at = Some(pressed);
     }
 
     fn dismiss(&mut self) {
@@ -1235,9 +2112,39 @@ impl Card for App {
     }
 }
 
+/// Sends the card a frame each time the screen is composed, while anything moves: a timer
+/// ticks about 64 times a second whatever the screen does, which drops and doubles frames
+/// against a 60 Hz screen and wastes a fast one. The thread exists only while something
+/// moves, so a still card costs nothing.
+fn pace(hwnd: HWND) {
+    if PACING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || loop {
+        while ANIMATING.load(Ordering::SeqCst) {
+            unsafe {
+                // Without composition there is no clock to follow; 60 a second will do.
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                if !FRAME_QUEUED.swap(true, Ordering::SeqCst) {
+                    let _ =
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        PACING.store(false, Ordering::SeqCst);
+        // Something may have started moving again just as this one stopped.
+        if !ANIMATING.load(Ordering::SeqCst) || PACING.swap(true, Ordering::SeqCst) {
+            break;
+        }
+    });
+}
+
 /// Shows the third-party notices in the default text editor. They are too long for the
 /// card, so they go to a file in the temporary folder, rewritten each time.
-fn open_licenses() {
+pub(crate) fn open_licenses() {
     let path = std::env::temp_dir().join("WordSide-THIRD-PARTY-LICENSES.txt");
     if std::fs::write(&path, crate::cli::licenses()).is_ok() {
         unsafe {
@@ -1258,7 +2165,8 @@ fn open_licenses() {
 enum Pick {
     Copy(String),
     Open(String),
-    Settings,
+    Pin,
+    DefaultSize,
 }
 
 fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
@@ -1310,6 +2218,39 @@ fn read_clipboard_text() -> Option<String> {
 }
 
 /// Returns false when a message arrives while the app is already borrowed.
+/// The settings page's copy of the app, taken and let go.
+fn app_snapshot() -> Option<panel::Snapshot> {
+    let mut snap = None;
+    with_app(|app| snap = Some(app.snapshot()));
+    snap
+}
+
+/// A change made on the settings page. Runs with the page let go; the app is borrowed only
+/// while it changes, and the page hears back after.
+pub(crate) fn panel_change(change: PageChange) {
+    match change {
+        PageChange::Nothing | PageChange::Close => {}
+        PageChange::Licenses => open_licenses(),
+        PageChange::ToggleAuto => {
+            update_and_fit(|app| app.toggle_auto());
+        }
+        PageChange::Appearance(appearance) => {
+            update_and_fit(|app| app.set_appearance(appearance));
+        }
+        PageChange::Apply(text) => {
+            let mut result = Err(Reason::NotSaved);
+            with_app(|app| result = app.apply_hotkey(text.clone()));
+            if let Some(snap) = app_snapshot() {
+                panel::applied(&text, result, snap);
+            }
+            return;
+        }
+    }
+    if let Some(snap) = app_snapshot() {
+        panel::sync(snap);
+    }
+}
+
 fn with_app(run: impl FnOnce(&mut App)) -> bool {
     APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut app) => {
@@ -1323,7 +2264,7 @@ fn with_app(run: impl FnOnce(&mut App)) -> bool {
 }
 
 fn scaled_point(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let scale = window_dpi(hwnd) as f32 / 96.0;
+    let scale = card_px(hwnd);
     let x = (lparam.0 & 0xffff) as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
     (x / scale, y / scale)
@@ -1361,7 +2302,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_DPICHANGED => {
                 let bounds = &*(lparam.0 as *const RECT);
                 with_app(|app| {
-                    let dpi = (wparam.0 & 0xffff) as f32;
+                    let dpi = (wparam.0 & 0xffff) as f32 * card_scale();
                     if let Some(target) = &app.target {
                         target.SetDpi(dpi, dpi);
                     }
@@ -1380,8 +2321,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_ERASEBKGND => LRESULT(1),
             // Dragged by its search bar: it stays where it is put.
+            // Dragged off what it was measured on, the fill evens out. Not on entering the move
+            // loop: a plain click on the head enters it too, without moving the card.
+            WM_MOVING => {
+                with_app(|app| {
+                    if app.behind_fade.target != 0.0 {
+                        app.behind_fade.target = 0.0;
+                        app.animate();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_ENTERSIZEMOVE => {
-                with_app(|app| app.rise = None);
+                with_app(|app| {
+                    app.rise = None;
+                    app.floor = None;
+                    app.reserve();
+                    app.apply_floor();
+                });
                 LRESULT(0)
             }
             WM_NCHITTEST => {
@@ -1390,11 +2347,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut point);
-                let scale = window_dpi(hwnd) as f32 / 96.0;
+                let scale = card_px(hwnd);
                 let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 let mut over_action = false;
-                with_app(|app| over_action = app.frame.hit(x, y, app.scroll).is_some());
-                let drag = y < INPUT_H && !over_action;
+                let mut head = 0.0;
+                with_app(|app| {
+                    over_action = app.frame.hit(x, y, app.scene.glide.pos).is_some()
+                        || grip_at(x, y, app.frame.height()).is_some();
+                    head = app.frame.head_height();
+                });
+                // Dragged by its head, around the word: it stays where it is put.
+                let drag = y < head && !over_action;
                 LRESULT(if drag {
                     HTCAPTION as isize
                 } else {
@@ -1405,23 +2368,71 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
                 let _ = ScreenToClient(hwnd, &mut point);
-                let scale = window_dpi(hwnd) as f32 / 96.0;
+                let scale = card_px(hwnd);
+                let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
                 let mut over_action = false;
+                let mut grip = None;
                 with_app(|app| {
-                    over_action = app
-                        .frame
-                        .hit(point.x as f32 / scale, point.y as f32 / scale, app.scroll)
-                        .is_some()
+                    over_action = app.frame.clickable(x, y, app.scene.glide.pos);
+                    grip = app
+                        .size_drag
+                        .map(|drag| drag.grip)
+                        .or_else(|| grip_at(x, y, app.frame.height()));
+                    // A card that grows upwards only resizes sideways.
+                    if app.rise.is_some() {
+                        grip = grip.map(|_| Grip::Edge);
+                    }
                 });
-                if let Ok(cursor) =
-                    LoadCursorW(None, if over_action { IDC_HAND } else { IDC_ARROW })
-                {
+                let cursor = match grip {
+                    Some(Grip::Corner) => IDC_SIZENWSE,
+                    Some(Grip::Edge) => IDC_SIZEWE,
+                    None if over_action => IDC_HAND,
+                    None => IDC_ARROW,
+                };
+                if let Ok(cursor) = LoadCursorW(None, cursor) {
                     SetCursor(Some(cursor));
                 }
                 LRESULT(1)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = scaled_point(hwnd, lparam);
+                // The right edge and the bottom-right corner resize the card; a double-click
+                // there puts it back to 100% (PRD 2.4 “卡片大小”).
+                let mut resizing = false;
+                update_and_fit(|app| {
+                    let Some(grip) = grip_at(x, y, app.frame.height()) else {
+                        return;
+                    };
+                    resizing = true;
+                    let quick = std::time::Duration::from_millis(GetDoubleClickTime() as u64);
+                    if app
+                        .grip_press
+                        .take()
+                        .is_some_and(|(_, at)| at.elapsed() <= quick)
+                    {
+                        app.set_scale(size::DEFAULT, true);
+                        return;
+                    }
+                    app.grip_press = Some((grip, Instant::now()));
+                    let mut at = POINT::default();
+                    let _ = GetCursorPos(&mut at);
+                    let mut bounds = RECT::default();
+                    let _ = GetWindowRect(app.hwnd, &mut bounds);
+                    app.size_drag = Some(SizeDrag {
+                        grip,
+                        from: (at.x, at.y),
+                        scale: card_scale(),
+                        card: (
+                            (bounds.right - bounds.left) as f32,
+                            (bounds.bottom - bounds.top) as f32,
+                        ),
+                    });
+                    app.set_scale(card_scale(), false);
+                });
+                if resizing {
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 // On a strip that scrolls, a drag scrolls it and only a click picks a tab
                 // or plays a reading.
                 let mut pressed = false;
@@ -1436,13 +2447,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     return LRESULT(0);
                 }
                 update_and_fit(|app| {
-                    if let Some(action) = app.frame.hit(x, y, app.scroll) {
+                    if let Some(action) = app.frame.hit(x, y, app.scene.glide.pos) {
                         app.act(action);
                     }
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let mut resized = false;
+                update_and_fit(|app| {
+                    if app.size_drag.take().is_some() {
+                        resized = true;
+                        app.set_scale(card_scale(), true);
+                    }
+                });
+                if resized {
+                    let _ = ReleaseCapture();
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 let (x, y) = scaled_point(hwnd, lparam);
                 let mut press = None;
                 with_app(|app| press = app.strip_press.take());
@@ -1450,7 +2473,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = ReleaseCapture();
                     if !dragged {
                         update_and_fit(|app| {
-                            if let Some(action) = app.frame.hit(x, y, app.scroll) {
+                            if let Some(action) = app.frame.hit(x, y, app.scene.glide.pos) {
                                 app.act(action);
                             }
                         });
@@ -1460,10 +2483,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with_app(|app| app.strip_press = None);
+                update_and_fit(|app| {
+                    app.strip_press = None;
+                    // Capture taken away mid-drag: keep the size it got to.
+                    if app.size_drag.take().is_some() {
+                        app.set_scale(card_scale(), true);
+                    }
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                let mut sizing = false;
+                update_and_fit(|app| {
+                    let Some(drag) = app.size_drag else {
+                        return;
+                    };
+                    sizing = true;
+                    let mut at = POINT::default();
+                    let _ = GetCursorPos(&mut at);
+                    let moved = ((at.x - drag.from.0) as f32, (at.y - drag.from.1) as f32);
+                    let scale = size::drag(
+                        drag.scale,
+                        moved,
+                        drag.card,
+                        drag.grip == Grip::Corner,
+                        app.rise.is_some(),
+                    );
+                    if (scale - card_scale()).abs() > 1e-4 {
+                        app.set_scale(scale, false);
+                    }
+                });
+                if sizing {
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 let point = scaled_point(hwnd, lparam);
                 let mut dragging = false;
                 with_app(|app| {
@@ -1489,21 +2542,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         return;
                     }
                     app.mouse = Some(point);
-                    if app.keyboard {
-                        app.keyboard = false;
-                        app.hover = None;
-                    }
-                    // A new row under the mouse starts its pop-up; the timer drives the frames.
-                    let row = app
-                        .frame
-                        .hovered_row_top(point.0, point.1, app.scroll)
-                        .map(|top| top as i32);
-                    if row != app.hover.map(|(top, _)| top) {
-                        app.hover = row.map(|top| (top, Instant::now()));
-                        if row.is_some() {
-                            let _ = SetTimer(Some(hwnd), LIFT_TIMER, 15, None);
-                        }
-                    }
+                    app.keyboard = false;
+                    app.follow_mouse();
+                    app.pin_top();
                 });
                 if entered {
                     let mut track = TRACKMOUSEEVENT {
@@ -1518,9 +2559,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with_app(|app| {
+                update_and_fit(|app| {
                     app.mouse = None;
-                    app.hover = None;
+                    if app.over_sense {
+                        app.over_sense = false;
+                        if let Content::Entry(view) = &mut app.content {
+                            view.leave();
+                        }
+                        app.animate();
+                    }
                 });
                 invalidate(hwnd);
                 LRESULT(0)
@@ -1542,24 +2589,66 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 update_and_fit(|app| app.poll_sound());
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == LIFT_TIMER => {
-                let mut running = false;
-                with_app(|app| {
-                    running = app
-                        .hover
-                        .is_some_and(|(_, since)| since.elapsed() < LIFT_TIME);
-                });
-                if !running {
-                    let _ = KillTimer(Some(hwnd), LIFT_TIMER);
-                }
+            hover_view::WM_HOVER => {
+                update_and_fit(|app| app.hover_acts());
                 invalidate(hwnd);
+                LRESULT(0)
+            }
+            // Locking, switching user or sleeping ends hover lookup.
+            0x02B1 /* WM_WTSSESSION_CHANGE */ if matches!(wparam.0, 2 | 4 | 7) => {
+                with_app(|app| app.shortcut.void());
+                hover_view::exit();
+                LRESULT(0)
+            }
+            0x0218 /* WM_POWERBROADCAST */ if wparam.0 == 4 /* PBT_APMSUSPEND */ => {
+                with_app(|app| app.shortcut.void());
+                hover_view::exit();
+                LRESULT(1)
+            }
+            dot::WM_DOT => {
+                update_and_fit(|app| app.open_dot());
+                LRESULT(0)
+            }
+            dismiss_guard::WM_GUARD => {
+                with_app(|app| {
+                    if !app.pinned && IsWindowVisible(app.hwnd).as_bool() {
+                        app.hide();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_FRAME => {
+                FRAME_QUEUED.store(false, Ordering::SeqCst);
+                update_and_fit(|app| {
+                    if app.clock.is_some() && !app.tick() {
+                        app.stop_animating();
+                    }
+                });
+                // Drawn now rather than when the queue runs dry, so it lands on this frame.
+                invalidate(hwnd);
+                let _ = UpdateWindow(hwnd);
                 LRESULT(0)
             }
             // Over a strip that doesn't all fit, the wheel and a touchpad's sideways swipe
             // scroll it; elsewhere the wheel scrolls the senses.
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0 * 48.0;
+                let notches = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+                // Ctrl+wheel resizes the card, a 5% step a notch (PRD 2.4 “卡片大小”).
+                const MK_CONTROL: usize = 0x0008;
+                if msg == WM_MOUSEWHEEL && wparam.0 & MK_CONTROL != 0 {
+                    update_and_fit(|app| {
+                        app.zoom_notches += notches;
+                        let steps = app.zoom_notches.trunc();
+                        if steps != 0.0 {
+                            app.zoom_notches -= steps;
+                            app.set_scale(size::wheel(card_scale(), steps as i32), true);
+                        }
+                    });
+                    invalidate(hwnd);
+                    return LRESULT(0);
+                }
                 with_app(|app| {
+                    let delta = notches * 48.0;
                     let strip = app
                         .mouse
                         .and_then(|(x, y)| app.frame.scrolling_strip_at(x, y));
@@ -1567,22 +2656,33 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let step = if msg == WM_MOUSEHWHEEL { delta } else { -delta };
                         app.scroll_strip(strip, app.strip_scroll(strip) + step);
                     } else if msg == WM_MOUSEWHEEL {
-                        app.scroll = (app.scroll - delta).clamp(0.0, app.frame.max_scroll());
+                        // A card with nothing to scroll and no senses doesn't light up.
+                        let max = app.frame.max_scroll();
+                        if max > 0.0 || app.frame.senses() > 0 {
+                            app.scene.wheel(-notches * NOTCH, max);
+                            app.animate();
+                        }
                     }
                 });
                 invalidate(hwnd);
                 LRESULT(0)
             }
+            // Typing takes the word's place; Enter looks it up.
             WM_CHAR => {
                 let c = char::from_u32(wparam.0 as u32).unwrap_or('\0');
-                with_app(|app| {
-                    if app.page.is_some() {
-                        return;
-                    }
+                update_and_fit(|app| {
+                    app.pin_top();
                     if c == '\u{8}' {
-                        app.query.pop();
-                    } else if !c.is_control() && app.query.chars().count() < 100 {
-                        app.query.push(c);
+                        let Some(typed) = &mut app.typing else {
+                            return;
+                        };
+                        typed.pop();
+                    } else if !c.is_control() {
+                        let typed = app.typing.get_or_insert_with(String::new);
+                        if typed.chars().count() >= 100 {
+                            return;
+                        }
+                        typed.push(c);
                     } else {
                         return;
                     }
@@ -1594,7 +2694,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_KEYDOWN => {
                 let key = wparam.0 as u16;
                 update_and_fit(|app| app.key(key));
-                with_app(|app| app.keyboard_moved(key));
+                invalidate(hwnd);
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
@@ -1631,19 +2731,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            // Alt combinations arrive as system keys; only recording a shortcut wants them.
-            WM_SYSKEYDOWN | WM_SYSCHAR => {
-                let mut recording = false;
-                with_app(|app| recording = app.page.as_ref().is_some_and(|page| page.recording));
-                if !recording {
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                }
-                if msg == WM_SYSKEYDOWN {
-                    let key = wparam.0 as u16;
-                    update_and_fit(|app| app.key(key));
-                }
-                LRESULT(0)
-            }
             WM_ACTIVATE => {
                 if wparam.0 & 0xffff == WA_INACTIVE as usize {
                     with_app(|app| {
@@ -1665,48 +2752,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 with_app(|app| app.show());
                 LRESULT(0)
             }
+            // Version 4 of the tray (`tray::add`): the event is in the low word of `lparam`, the
+            // icon's place in `wparam`. A click or Enter on the icon opens or closes the
+            // settings page; the right button or the menu key shows the menu, only 退出.
             WM_TRAY => {
+                let at = POINT {
+                    x: (wparam.0 & 0xffff) as i16 as i32,
+                    y: ((wparam.0 >> 16) & 0xffff) as i16 as i32,
+                };
                 match (lparam.0 as u32) & 0xffff {
-                    WM_LBUTTONUP => {
-                        with_app(|app| app.show());
+                    tray::NIN_SELECT | tray::NIN_KEYSELECT => {
+                        if let Some(snap) = app_snapshot() {
+                            panel::tray_click(snap, at);
+                        }
                     }
-                    // The blocked-shortcut notification: straight to the shortcut setting.
+                    // The blocked-shortcut notification: straight into recording a new one.
                     tray::NIN_BALLOONUSERCLICK => {
-                        update_and_fit(|app| {
-                            app.open_settings();
-                            if let Some(page) = &mut app.page {
-                                page.row = 1;
-                            }
-                            app.rebuild();
-                            app.show();
-                        });
+                        if let Some(snap) = app_snapshot() {
+                            panel::open(snap, true, menu::cursor());
+                        }
                     }
-                    WM_RBUTTONUP => {
-                        let (mut enabled, mut hotkey) = (false, String::new());
-                        with_app(|app| {
-                            enabled = app.settings.enabled;
-                            if app.hotkey_active() {
-                                hotkey = app.settings.lookup_hotkey.clone();
-                            }
-                        });
+                    WM_CONTEXTMENU => {
+                        panel::close();
                         // The menu runs its own message loop, so the app is not borrowed here.
-                        match tray::menu(hwnd, enabled, &hotkey) {
-                            Some(Command::ToggleAuto) => {
-                                with_app(|app| app.toggle_auto());
-                            }
-                            Some(Command::Lookup) => {
-                                with_app(|app| app.show());
-                            }
-                            Some(Command::Quit) => {
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            Some(Command::Settings) => {
-                                update_and_fit(|app| {
-                                    app.open_settings();
-                                    app.show();
-                                });
-                            }
-                            None => {}
+                        if tray::menu(hwnd, at) == Some(tray::Command::Quit) {
+                            let _ = DestroyWindow(hwnd);
                         }
                     }
                     _ => {}
@@ -1726,10 +2796,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     // The taskbar may have switched between light and dark.
                     tray::update(app.hwnd, app.tray_status());
                 });
+                if let Some(snap) = app_snapshot() {
+                    panel::sync(snap);
+                }
                 LRESULT(0)
             }
             WM_RESULT => {
                 update_and_fit(|app| app.receive());
+                LRESULT(0)
+            }
+            verify::WM_VERIFY => {
+                if wparam.0 == 1 {
+                    update_and_fit(|app| app.verified());
+                } else {
+                    // Only the state changes (the button looks the same), and the card may
+                    // be hidden: nothing to lay out or resize.
+                    with_app(|app| app.verify_ended());
+                }
                 LRESULT(0)
             }
             WM_CLIP => {
@@ -1737,6 +2820,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                hover_view::destroy();
+                dot::destroy();
+                panel::destroy();
                 tray::remove(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -1769,8 +2855,16 @@ fn content_from(payload: &serde_json::Value) -> Content {
     let word = payload["entry"]["word"].as_str().unwrap_or("").to_owned();
     match read_api_entry(payload, &word, "en-cn") {
         Ok(entry) => Content::Entry(Box::new(EntryView::new(entry))),
-        Err(error) => Content::Failure(FailureView::from_error(&error, &word)),
+        Err(error) => Content::Failure(failure_view(&error, &word)),
     }
+}
+
+/// A failed lookup's view; a blocked one offers verification when WebView2 can run it.
+fn failure_view(error: &crate::entry::LookupError, word: &str) -> FailureView {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    let mut failure = FailureView::from_error(error, word);
+    failure.offer_verify(*AVAILABLE.get_or_init(verify::available));
+    failure
 }
 
 enum Instance {
@@ -1818,9 +2912,16 @@ pub fn run() -> Result<()> {
         return crate::icon::export(std::path::Path::new(&path));
     }
     // Development runs show saved data and may sit beside the real app.
-    let development = ["--payload", "--parse", "--first-paint"]
-        .into_iter()
-        .any(flag);
+    let development = [
+        "--payload",
+        "--parse",
+        "--first-paint",
+        "--settings",
+        "--dot",
+        "--hover",
+    ]
+    .into_iter()
+    .any(flag);
     let launch = if development {
         Instance::Development
     } else {
@@ -1829,6 +2930,19 @@ pub fn run() -> Result<()> {
     if let Instance::Again = launch {
         return Ok(());
     }
+    // A hover cut short (the process killed) leaves the system pointer blank: put the
+    // user's own back now, and on a panic, which aborts without running destructors.
+    hover_view::restore_cursors();
+    // Windows' OCR keeps objects that belong to the multithreaded apartment, which ends with
+    // the last thread in it; a later ask then used a gone object and crashed (2026-11-30,
+    // access violation in `--hover` after a thread that had asked had ended). The apartment
+    // now lasts as long as the process.
+    let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        hover_view::restore_cursors();
+        previous(info);
+    }));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
@@ -1856,6 +2970,8 @@ pub fn run() -> Result<()> {
         )?;
         // The box only takes English, and an active IME would swallow Enter as VK_PROCESSKEY.
         let _ = ImmAssociateContext(hwnd, HIMC::default());
+        // From here a blocked lookup may start the verification browser (verify.rs).
+        verify::init(hwnd.0 as isize);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1884,17 +3000,23 @@ pub fn run() -> Result<()> {
         if let Instance::First(event) = launch {
             wait_for_launches(event, hwnd);
         }
+        // 外观 on the settings page (`theme`, 0.3.x's field): 自动 follows what is behind the
+        // card (`refresh_theme`). Development runs can force one without saving it.
+        let forced = flag("--light") || flag("--dark");
         let choice = if flag("--light") {
-            ThemeChoice::Light
+            Appearance::Light
         } else if flag("--dark") {
-            ThemeChoice::Dark
+            Appearance::Dark
         } else {
-            match preferences.theme.as_str() {
-                "light" => ThemeChoice::Light,
-                "dark" => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
-            }
+            preferences.appearance()
         };
+        // `--scale 80` shows a development run at another size without saving it.
+        let scale = option("--scale")
+            .and_then(|value| value.parse::<f32>().ok())
+            .map_or(preferences.card_scale, |percent| {
+                size::settle(percent / 100.0)
+            });
+        CARD_PERCENT.store((scale * 100.0).round() as u32, Ordering::Relaxed);
         let content = initial_content();
         // A saved entry reads as if it had just been looked up, word in the box.
         let query = match &content {
@@ -1910,13 +3032,24 @@ pub fn run() -> Result<()> {
             frame: Frame::default(),
             content,
             query,
-            scroll: 0.0,
+            typing: None,
+            scene: Scene::default(),
+            clock: None,
+            resize: None,
+            guard: None,
+            loading_since: Instant::now(),
             mouse: None,
-            hover: None,
+            over_sense: false,
             keyboard: false,
             strip_press: None,
             pinned: false,
             choice,
+            forced,
+            dot: None,
+            ocr_hint: false,
+            shortcut: hover::Shortcut::default(),
+            hover_words: None,
+            pressed_at: None,
             dark: true,
             glass,
             serial: 0,
@@ -1930,14 +3063,34 @@ pub fn run() -> Result<()> {
             clips: HashMap::new(),
             settings: preferences,
             settings_path,
-            page: None,
             bridge,
             capture_down: false,
             rise: None,
             report_paint: flag("--first-paint").then_some(start),
+            size_drag: None,
+            grip_press: None,
+            zoom_notches: 0.0,
+            badge: None,
+            floor: None,
+            reserve: None,
+            backdrop: None,
+            beneath: Vec::new(),
+            backdrop_dark: None,
+            behind: Vec::new(),
+            glow_colour: None,
+            behind_fade: Fade::at(1.0),
         };
         app.refresh_theme();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        panel::create()?;
+        dot::create(hwnd)?;
+        hover_view::create(hwnd)?;
+        // Asked off the window's thread. Not in development runs, which never capture: there
+        // `--hover` reads on the window's thread at once, and the two first asks of Windows'
+        // OCR at the same moment were seen to block each other (2026-11-30).
+        // Asked once at start, off the window's thread (about 3 ms here).
+        std::thread::spawn(|| OCR_READY.store(ocr::available(), Ordering::SeqCst));
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, 0);
         with_app(|app| {
             tray::add(app.hwnd, app.tray_status());
             // The capture thread registers the shortcut; look a moment later.
@@ -1945,8 +3098,47 @@ pub fn run() -> Result<()> {
         });
         // A normal start waits in the tray; the shortcut, the tray or another launch shows
         // the card. Development runs show their data right away.
-        if development {
+        if flag("--hover") {
+            hover_view::demo();
+        } else if flag("--dot") {
+            // `--dot` (development): the dot after a word ending 450 × 350 px in from the
+            // screen's bottom-right corner, as a selection shows it with automatic lookup off.
+            // It opens nothing.
+            let at = POINT {
+                x: GetSystemMetrics(SM_CXSCREEN) - 450,
+                y: GetSystemMetrics(SM_CYSCREEN) - 350,
+            };
+            let word = capture::ScreenRect {
+                left: at.x - 80,
+                top: at.y - 20,
+                right: at.x,
+                bottom: at.y,
+            };
+            let mut choice = Appearance::Auto;
+            with_app(|app| choice = app.choice);
+            dot::show(Some(word), (at.x, at.y), choice);
+        } else if flag("--settings") {
+            // `--settings` (development): the settings page, as a tray click opens it.
+            if let Some(snap) = app_snapshot() {
+                panel::open(snap, flag("--recording"), menu::cursor());
+            }
+        } else if development {
             with_app(|app| app.show());
+            // `--above`: the sample card behaves as one that opened above a word, growing
+            // upwards from the word's line, to check `pin_top` without a selection. The line
+            // sits at the bottom of the work area, or `--room` DIP above it.
+            if flag("--above") {
+                with_app(|app| {
+                    let px = card_px(app.hwnd);
+                    let room = option("--room").and_then(|value| value.parse::<f32>().ok());
+                    if let Some(bottom) = work_bottom(app.hwnd) {
+                        let line = 2.0 * placement::HALF_LINE + room.unwrap_or(0.0);
+                        app.rise = Some(bottom - ((line + placement::GAP) * px).round() as i32);
+                        app.reserve();
+                        app.fit();
+                    }
+                });
+            }
         } else {
             // Waiting in the tray from the start: hand back what starting up touched, as
             // hiding the card would.

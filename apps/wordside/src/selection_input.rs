@@ -13,7 +13,7 @@ fn cjk(c: char) -> bool {
 
 /// Can go from a word's edges: anything but a letter or an ASCII digit. Letters such as
 /// the é of café stay, so a foreign word is turned down instead of cut short.
-fn stray(c: char) -> bool {
+pub(crate) fn stray(c: char) -> bool {
     !c.is_alphanumeric() || (!c.is_ascii() && (c.is_numeric() || cjk(c)))
 }
 

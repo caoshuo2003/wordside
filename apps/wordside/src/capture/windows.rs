@@ -59,6 +59,46 @@ extern "system" {
     fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
     fn IsWindowVisible(window: Handle) -> i32;
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    fn QueryFullProcessImageNameW(
+        process: Handle,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
+}
+/// The source program's executable name, for `Card::captured`. Empty if Windows won't say.
+fn source_app(pid: u32) -> SourceApp {
+    // PROCESS_QUERY_LIMITED_INFORMATION: enough for the image name, even of most
+    // elevated programs.
+    let process = unsafe { OpenProcess(0x1000, 0, pid) };
+    if process == 0 {
+        return SourceApp::default();
+    }
+    let mut image = [0u16; 1024];
+    let mut length = image.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut length) };
+    unsafe {
+        CloseHandle(process);
+    }
+    if ok == 0 {
+        return SourceApp::default();
+    }
+    SourceApp(app_name(&String::from_utf16_lossy(
+        &image[..length as usize],
+    )))
+}
+/// `C:\Program Files\Foo\Foo.EXE` → `foo.exe`.
+fn app_name(image: &str) -> String {
+    image
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
 fn pid(window: Handle) -> u32 {
     let mut value = 0;
     unsafe {
@@ -95,6 +135,7 @@ fn show(
     input_guard: Option<(Arc<AtomicU64>, u64)>,
     release: Option<(Activity, u64)>,
     selection: Selection,
+    located: Option<Located>,
 ) -> Receiver<bool> {
     let (tx, reply) = channel();
     let state = bridge.clone();
@@ -120,16 +161,18 @@ fn show(
             }) {
                 return true;
             }
-            if !manual && !state.enabled.load(Ordering::SeqCst) {
-                return true;
-            }
             if !publication_ready(release.as_ref()) || !sampled_released() {
                 return false;
             }
             // The card places itself (unless pinned) and shows without taking the focus.
             let at = (point.x, point.y);
             match &selection {
-                Selection::Word(word) => card.captured(word, at, manual),
+                Selection::Word(word) => card.captured(
+                    word,
+                    Anchor::new(at, located),
+                    source_app(source_pid),
+                    manual,
+                ),
                 failure => {
                     let (code, _) = failure
                         .failure()
@@ -208,6 +251,8 @@ struct Candidate {
     after: Instant,
     compatibility: Option<Snapshot>,
     guard: Option<(Arc<AtomicU64>, u64)>,
+    /// Where the source reported the word; only for a word the provider read itself.
+    located: Option<Located>,
 }
 fn publication_consumed(value: &mut Candidate) -> bool {
     match value.publication.as_ref().map(|reply| reply.try_recv()) {
@@ -402,6 +447,7 @@ fn candidate(
         after: now,
         compatibility,
         guard: value.guard,
+        located: None,
     }
 }
 fn sampled_press_invalidates(observed_events: bool, down: bool, was_down: bool) -> bool {
@@ -573,16 +619,30 @@ enum Resolution {
     Wait(Awaiting),
     Failed(Awaiting, Selection),
 }
+/// `finish_located` for a provider that reported no rectangles.
+#[cfg(test)]
 fn finish_probe(
+    value: Awaiting,
+    selection: Selection,
+    capture: &mut Capture,
+    observed_events: bool,
+    now: Instant,
+) -> Resolution {
+    finish_located(value, selection, None, capture, observed_events, now)
+}
+fn finish_located(
     mut value: Awaiting,
     selection: Selection,
+    located: Option<Located>,
     capture: &mut Capture,
     observed_events: bool,
     now: Instant,
 ) -> Resolution {
     match selection {
         Selection::Word(word) => {
-            Resolution::Ready(candidate(value, Selection::Word(word), now, None))
+            let mut ready = candidate(value, Selection::Word(word), now, None);
+            ready.located = located;
+            Resolution::Ready(ready)
         }
         failure => {
             reject_failure(&failure, capture);
@@ -725,7 +785,9 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
         unsafe {
             GetCursorPos(&mut point);
         }
-        let enabled = state.enabled.load(Ordering::SeqCst);
+        // 0.4.0 A1 (先读): selections are read whether or not automatic lookup is on; with
+        // it off the card shows the dot instead. Only the idle polling above follows it.
+        let enabled = true;
         let pinned = state.pinned.load(Ordering::SeqCst);
         let now = Instant::now();
         let input_stamp = release_stamp(observer.as_ref());
@@ -757,6 +819,12 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             candidate = None;
         }
         let shortcuts = manual_presses(observer.is_some(), binding, &inputs, &registered);
+        // When the hook saw the shortcut (registered presses: now).
+        let seen_at = inputs
+            .iter()
+            .rev()
+            .find(|event| event.shortcut.is_some())
+            .map(|event| event.at);
         let outside_press = inputs.iter().any(|event| {
             event.kind == Kind::Down
                 && !inside(
@@ -799,7 +867,7 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             candidate = None;
         }
         // Preserve the old automatic path if system hook registration failed. A
-        // sampled history is never trusted for OFF/manual clipboard compatibility.
+        // sampled history is never trusted for manual clipboard compatibility.
         if observer.is_none() && enabled && !awaiting.as_ref().is_some_and(|v| v.manual) {
             let event = |kind| Event {
                 kind,
@@ -975,6 +1043,12 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
             }
         }
         for event in shortcuts {
+            // The app hears of each press at once, before the wait for the keys to come up,
+            // so hover lookup's ring waits on no capture. What follows is unchanged.
+            let pressed = seen_at.unwrap_or_else(Instant::now);
+            (bridge.post)(Box::new(move |card: &mut dyn Card| {
+                card.shortcut_pressed(pressed)
+            }));
             // Each captured physical key-down is a new request. Typematic is
             // already filtered by the hook; no same-window request dedup here.
             serial = serial.wrapping_add(1);
@@ -1030,9 +1104,10 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
                     awaiting = Some(value);
                     continue;
                 }
-                let resolution = finish_probe(
+                let resolution = finish_located(
                     value,
                     result.selection,
+                    result.located,
                     &mut capture,
                     observer.is_some(),
                     now,
@@ -1160,6 +1235,7 @@ pub fn run(bridge: Arc<Bridge>, hotkey: String) {
                         value.guard.clone(),
                         release,
                         value.selection.clone(),
+                        value.located,
                     ));
                 }
             }
@@ -2054,6 +2130,65 @@ mod tests {
         let result = ready(resolve_deferred(value, &capture, 8, now));
         assert!(result.manual);
         assert_eq!(result.selection, Selection::Word("terminal".into()));
+    }
+    // Catches a rectangle that outlives its word: only a word the provider read itself
+    // keeps where the source said it was; a failure, and a word that the copy check
+    // supplied instead, are placed by the point.
+    #[test]
+    fn only_a_directly_read_word_keeps_its_rectangles() {
+        let now = Instant::now();
+        let located = Some(Located {
+            word: Some(ScreenRect {
+                left: 10,
+                top: 20,
+                right: 60,
+                bottom: 38,
+            }),
+            field: None,
+        });
+        let mut capture = Capture::default();
+        let value = drag(&mut capture, now, true).unwrap();
+        let read = ready(finish_located(
+            value,
+            Selection::Word("runtime".into()),
+            located,
+            &mut capture,
+            true,
+            now,
+        ));
+        assert_eq!(read.located, located);
+
+        let mut capture = Capture::default();
+        let value = drag(&mut capture, now, true).unwrap();
+        assert!(capture.recent.accept(
+            source(),
+            8,
+            true,
+            "terminal",
+            now + Duration::from_millis(15)
+        ));
+        let value = deferred(finish_located(
+            value,
+            Selection::Unsupported,
+            located,
+            &mut capture,
+            true,
+            now,
+        ));
+        let copied = ready(resolve_deferred(value, &capture, 8, now));
+        assert_eq!(copied.selection, Selection::Word("terminal".into()));
+        assert_eq!(
+            copied.located, None,
+            "the copied word was not where the provider said"
+        );
+    }
+    #[test]
+    fn source_app_is_the_lowercase_file_name() {
+        assert_eq!(app_name(r"C:\Program Files\Foo\Foo.EXE"), "foo.exe");
+        assert_eq!(app_name("notepad.exe"), "notepad.exe");
+        assert_eq!(app_name(""), "");
+        assert!(source_app(std::process::id()).0.ends_with(".exe"));
+        assert_eq!(source_app(0), SourceApp::default());
     }
     #[test]
     fn api6_regression_mouse_up_event_does_not_cancel_selection_using_old_button_sample() {

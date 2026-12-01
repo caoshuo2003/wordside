@@ -60,6 +60,9 @@ pub struct ProbeResult {
     clipboard_ole_formats: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard_restore: Option<super::windows_copy::RestoreState>,
+    /// Where the source reported the word, read with it. Never part of the diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located: Option<super::Located>,
 }
 impl ProbeResult {
     fn selection(serial: u64, selection: Selection) -> Self {
@@ -74,6 +77,7 @@ impl ProbeResult {
             clipboard_failure: None,
             clipboard_ole_formats: None,
             clipboard_restore: None,
+            located: None,
         }
     }
 }
@@ -274,6 +278,15 @@ fn unverified_word(
         }
         _ => None,
     }
+}
+/// The provider's place for its word, kept only when the answer is still that word: the
+/// copy check confirmed it, or there was none. A different word from the copy has no place.
+fn keep_located(
+    located: Option<super::Located>,
+    provided: Option<&Selection>,
+    answer: &Selection,
+) -> Option<super::Located> {
+    located.filter(|_| matches!(answer, Selection::Word(_)) && provided == Some(answer))
 }
 // Resolve read-only provider paths before a single optional copy transaction.
 fn read_provider(
@@ -491,6 +504,7 @@ impl Worker {
                     },
                 );
                 let native_verified = provider.as_ref().is_some_and(|reply| reply.native_verified);
+                let located = provider.as_ref().and_then(|reply| reply.located);
                 report.provider_detail = provider.as_ref().and_then(|reply| reply.provider_detail);
                 let mut outcome = provider.map(|reply| reply.selection);
                 if outcome.is_none()
@@ -668,6 +682,7 @@ impl Worker {
                     );
                     reply.retryable =
                         work_item.verify && retry_allowed(&reply.selection, input_attempted);
+                    reply.located = keep_located(located, provided.as_ref(), &reply.selection);
                     let _ = tx.send(reply);
                 }
             }
@@ -840,6 +855,7 @@ fn serve(
                             clipboard_failure,
                             clipboard_ole_formats: backup.as_ref().map(|value| value.ole_formats),
                             clipboard_restore: None,
+                            located: None,
                         }
                     }
                     super::windows_text::TextOrigin::Restore(sequence)
@@ -899,6 +915,7 @@ fn serve(
                             clipboard_failure: None,
                             clipboard_ole_formats: None,
                             clipboard_restore: None,
+                            located: None,
                         }
                     }
                     _ => {
@@ -908,28 +925,25 @@ fn serve(
                         if let Some(selection) = native {
                             let mut reply = ProbeResult::selection(request.serial, selection);
                             reply.native_verified = matches!(reply.selection, Selection::Word(_));
-                            reply.provider_detail = Some(detail.completed(&reply.selection));
+                            let detail = detail.completed(&reply.selection);
+                            reply.located = detail.located;
+                            // A RichEdit can't say where its selection is; UI Automation can.
+                            // Only asked once the word is read, only for its place, and never
+                            // at the word's expense: if UI Automation won't start or answers
+                            // slowly, the word goes out without a place.
+                            if let (Selection::Word(word), None) = (&reply.selection, reply.located)
+                            {
+                                if start_automation(&mut automation, &mut com_initialized) {
+                                    reply.located = automation.as_ref().and_then(|automation| {
+                                        locate_native(automation, request.text.focus, word)
+                                    });
+                                }
+                            }
+                            reply.provider_detail = Some(detail);
                             reply
                         } else {
-                            if automation.is_none() {
-                                if !com_initialized {
-                                    if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                                        com_initialized = true;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if let Ok(created) = CoCreateInstance::<_, IUIAutomation>(
-                                    &CUIAutomation,
-                                    None,
-                                    CLSCTX_INPROC_SERVER,
-                                ) {
-                                    if let Ok(timed) = created.cast::<IUIAutomation2>() {
-                                        let _ = timed.SetConnectionTimeout(500);
-                                        let _ = timed.SetTransactionTimeout(500);
-                                    }
-                                    automation = Some(created);
-                                }
+                            if !start_automation(&mut automation, &mut com_initialized) {
+                                break;
                             }
                             let mut reply = ProbeResult::selection(
                                 request.serial,
@@ -942,7 +956,9 @@ fn serve(
                                     }
                                 },
                             );
-                            reply.provider_detail = Some(detail.completed(&reply.selection));
+                            let detail = detail.completed(&reply.selection);
+                            reply.located = detail.located;
+                            reply.provider_detail = Some(detail);
                             reply
                         }
                     }
@@ -964,6 +980,56 @@ fn serve(
         }
     }
 }
+/// How long UI Automation may take over the place of a word already read natively: each
+/// call, and all of them together.
+const LOCATE_CALL_MS: u32 = 100;
+const LOCATE_BUDGET: Duration = Duration::from_millis(150);
+unsafe fn locate_native(
+    automation: &IUIAutomation,
+    focus: isize,
+    word: &str,
+) -> Option<super::Located> {
+    let deadline = Instant::now() + LOCATE_BUDGET;
+    let timed = automation.cast::<IUIAutomation2>().ok();
+    if let Some(timed) = &timed {
+        let _ = timed.SetTransactionTimeout(LOCATE_CALL_MS);
+    }
+    let located = automation
+        .ElementFromHandle(::windows::Win32::Foundation::HWND(focus as *mut _))
+        .ok()
+        .and_then(|element| super::windows_text::located_in(&element, word, deadline));
+    if let Some(timed) = &timed {
+        let _ = timed.SetTransactionTimeout(500);
+    }
+    located
+}
+/// Starts UI Automation in the helper once. False when COM itself won't start, which ends
+/// the helper; a failed UI Automation start leaves `automation` empty.
+unsafe fn start_automation(
+    automation: &mut Option<IUIAutomation>,
+    com_initialized: &mut bool,
+) -> bool {
+    if automation.is_some() {
+        return true;
+    }
+    if !*com_initialized {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+            *com_initialized = true;
+        } else {
+            return false;
+        }
+    }
+    if let Ok(created) =
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    {
+        if let Ok(timed) = created.cast::<IUIAutomation2>() {
+            let _ = timed.SetConnectionTimeout(500);
+            let _ = timed.SetTransactionTimeout(500);
+        }
+        *automation = Some(created);
+    }
+    true
+}
 pub fn helper_entry() -> bool {
     if std::env::args().nth(1).as_deref() != Some("--wordside-selection-helper") {
         return false;
@@ -973,6 +1039,31 @@ pub fn helper_entry() -> bool {
 }
 #[cfg(test)]
 mod tests {
+    // Catches a helper protocol change that an older or newer helper can't read: a reply
+    // without `located` still parses, and one with it keeps it.
+    #[test]
+    fn located_is_optional_on_the_helper_protocol() {
+        let old: ProbeResult =
+            serde_json::from_str(r#"{"serial":3,"selection":{"kind":"word","detail":"runtime"}}"#)
+                .unwrap();
+        assert_eq!(old.located, None);
+        let mut reply = ProbeResult::selection(4, Selection::Word("runtime".into()));
+        assert!(!serde_json::to_string(&reply).unwrap().contains("located"));
+        let located = super::super::Located {
+            word: Some(super::super::ScreenRect {
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4,
+            }),
+            field: None,
+        };
+        reply.located = Some(located);
+        let back: ProbeResult =
+            serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
+        assert_eq!(back.located, Some(located));
+    }
+
     use super::super::windows_text::{tests::ExternalFixture, TextOrigin};
     use super::*;
     #[test]
@@ -1101,6 +1192,17 @@ mod protocol_tests {
             if request.text.pid == 42 {
                 reply.native_verified = true;
             }
+            if request.text.pid == 46 {
+                reply.located = Some(super::super::Located {
+                    word: Some(super::super::ScreenRect {
+                        left: 10,
+                        top: 20,
+                        right: 60,
+                        bottom: 38,
+                    }),
+                    field: None,
+                });
+            }
             if request.text.pid == 43 {
                 reply.selection = Selection::ReadError("Synthetic provider restart".into());
             }
@@ -1111,6 +1213,7 @@ mod protocol_tests {
                         super::super::windows_text::ProviderRejection::UiaFocusChanged,
                     ),
                     ancestor_count: 9,
+                    located: None,
                 });
             }
             match request.text.origin {
@@ -1148,6 +1251,51 @@ mod protocol_tests {
         }
     }
 
+    // Catches the worker rebuilding its answer and losing the provider's place, which left
+    // every card placed by the point however well the source reported the word.
+    #[test]
+    fn the_providers_place_reaches_the_answer() {
+        let (worker, answers) = Worker::start(
+            std::env::current_exe().unwrap(),
+            arguments(),
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+        );
+        worker.submit(request(1, 46, TextOrigin::Focused));
+        let answer = answers.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(answer.selection, Selection::Word("runtime".into()));
+        assert_eq!(
+            answer.located.and_then(|located| located.word),
+            Some(super::super::ScreenRect {
+                left: 10,
+                top: 20,
+                right: 60,
+                bottom: 38
+            })
+        );
+    }
+    #[test]
+    fn a_place_stays_only_with_the_word_it_was_read_with() {
+        let place = Some(super::super::Located::default());
+        let runtime = Selection::Word("runtime".into());
+        let terminal = Selection::Word("terminal".into());
+        assert_eq!(keep_located(place, Some(&runtime), &runtime), place);
+        assert_eq!(
+            keep_located(place, Some(&runtime), &terminal),
+            None,
+            "the copy disagreed"
+        );
+        assert_eq!(
+            keep_located(place, Some(&Selection::Unsupported), &runtime),
+            None,
+            "the word came from the copy alone"
+        );
+        assert_eq!(
+            keep_located(place, Some(&runtime), &Selection::SourceMismatch),
+            None
+        );
+        assert_eq!(keep_located(None, Some(&runtime), &runtime), None);
+    }
     #[test]
     fn pebrel_scoped_clipboard_modes_roundtrip_without_widening_standard_origins() {
         let mut peer = Helper::spawn(&std::env::current_exe().unwrap(), &arguments()).unwrap();

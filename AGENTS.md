@@ -16,7 +16,8 @@ Windows x64 极简划词词典：纯 Rust + Direct2D，单个 exe。代码全部
 | 位置 | 内容 |
 |---|---|
 | `apps/wordside/src/capture/` | Windows 取词，从 0.2.0 整体搬来，风险最高：判断逻辑和时序不随手改 |
-| `apps/wordside/src/dictionary/`、`lookup.rs` | 读取单词 API，只搬不改 |
+| `apps/wordside/src/dictionary/`、`lookup.rs` | 读取单词 API：解析只搬不改；取网页的部分在 0.4.0 加了经 WebView2 取的通道 |
+| `apps/wordside/src/verify.rs`、`webview.rs` | Cambridge 验证：被拦时用户本人在 WebView2 窗口里过验证，之后由它取网页和发音 |
 | `apps/wordside/src/app.rs`、`render.rs`、`card.rs` | 窗口、绘制、卡片状态 |
 | `modules/cambridge-dictionary-api/` | 上游 JS 解析器，用于对照和生成测试数据（`tools/generate-native-fixtures.cjs`），不进发布包 |
 
@@ -36,11 +37,11 @@ cargo build --manifest-path apps/wordside/Cargo.toml --release
 ## 必须遵守
 
 - **不要直接跑 `cargo test -- --ignored`。** 被忽略的是操作真实窗口、剪贴板和声音设备的实机测试，按[开发指南](docs/DEVELOPMENT.md)逐个指定运行。
-- **不绕过 Cambridge 的人机验证。** 不伪装指纹，不自动完成验证，不逐个换代理出口。
+- **不绕过 Cambridge 的人机验证。** 不伪装指纹，不自动完成验证，不逐个换代理出口。验证只在用户点按钮打开、显示在屏幕上的窗口里进行；在后台启动的 WebView2 一律关掉网站脚本；不把 WebView2 的 cookie 拿出来给其他请求用。
 - **不改应用标识** `local.wordside.dictionary.api-preview`，否则用户设置会丢失。
-- **读取单词 API 只搬不改。** 除路径和模块引用外不改逻辑，输出的 JSON 不变。
-- **守住性能预算。** 不引入 WebView、前端框架或内置字体；超出产品开发文档 3.1 节的预算要说明原因。
-- **不放宽** 外部链接白名单和隐私边界：词条缓存只在内存；不保存查询记录；诊断文件不含单词和剪贴板内容。
+- **解析只搬不改。** `dictionary/parser.rs` 除路径和模块引用外不改逻辑，输出的 JSON 不变。短语和意思分组由旁边的 `dictionary/senses.rs` 另读，加在取词结果的 `senses` 里，不进 `parser.rs`（2026-11-25 维护者选定）。取网页的部分（`dictionary/http.rs`、`verify.rs`）可以改，但经 WebView2 取到的网页要按直接请求的同一套规则判断（状态码、地址、大小）。
+- **守住性能预算。** 不引入前端框架或内置字体。WebView2 只用于 Cambridge 验证：被拦且用户点了“去 Cambridge 验证”（或之前验证过）才启动，闲置 3 分钟关闭，平时不启动；界面不用它。超出产品开发文档 3.1 节的预算要说明原因。
+- **不放宽** 外部链接白名单和隐私边界：词条缓存只在内存；不保存查询记录；诊断文件不含单词和剪贴板内容。唯一的例外：悬空取词缺英文识别时可以打开 Windows 设置的 `ms-settings:regionlanguage` 这一页，代码里精确匹配这一个地址（2026-11-28 维护者确认）；悬空取词截的屏幕只在内存、认完即丢。
 - **保留** Nongfsq / EliasChen 的署名和 MIT 许可。
 - **解析器变化** 要验证完整字段和顺序，不能静默丢内容。
 - **不提交** 依赖、编译缓存、Release 二进制、真实网页、选词内容或凭据。
