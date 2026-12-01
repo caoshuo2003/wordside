@@ -1,6 +1,7 @@
-//! The dot (PRD 2.4 A1, the 2026-11-28 final design): with automatic lookup off, a word
-//! that was read shows a small paper button at its end instead of the card; hovering it
-//! for 0.22 s or pressing it opens the card. Where it goes is pure logic, tested here.
+//! The dot (PRD 2.4 A1, the 2026-11-28 final design; its place by the 12-01 补稿定稿): with
+//! automatic lookup off, a word that was read shows a small paper button under its end
+//! instead of the card; hovering it for 0.22 s or pressing it opens the card. Where it goes
+//! is pure logic, tested here.
 use crate::{
     capture::{copy_policy::own_input, ScreenRect},
     panel::{Curve, Tween},
@@ -46,8 +47,9 @@ fn px(dips: f32, scale: f32) -> i32 {
 
 /// The dot's top-left corner in screen pixels.
 ///
-/// With the word's rectangle: right of the word by 3, bottoms level; when that would come
-/// within 3 of the work area's right edge, below the word by 3 with right edges level.
+/// With the word's rectangle (2026-12-01 补稿定稿): under the word's end by 3, right edges
+/// level, whatever follows the word (after it, the dot sat on the rest of a path); when that
+/// would come within 3 of the work area's bottom, above the word's end by 3 instead.
 /// Without it: 12 right of and below where the mouse let go. Either way inside the work
 /// area, at least 3 from its edges.
 pub fn place(
@@ -58,10 +60,10 @@ pub fn place(
 ) -> (i32, i32) {
     let (size, gap) = (px(DIAMETER, scale), px(GAP, scale));
     let (left, top) = match word {
-        Some(word) if word.right + gap + size + gap <= work.right => {
-            (word.right + gap, word.bottom - size)
+        Some(word) if word.bottom + gap + size + gap <= work.bottom => {
+            (word.right - size, word.bottom + gap)
         }
-        Some(word) => (word.right - size, word.bottom + gap),
+        Some(word) => (word.right - size, word.top - gap - size),
         None => {
             let offset = px(OFFSET, scale);
             (release.0 + offset, release.1 + offset)
@@ -884,27 +886,26 @@ mod tests {
         bottom: 1040,
     };
 
-    // Catches: the dot on the wrong side of the word, its top rather than its bottom
-    // level with the word's, or the gap left out.
+    // Catches: the dot still after the word (the 11-28 rule: on what follows a word in a
+    // path), its left rather than its right edge level with the word's, or the gap left out.
     #[test]
-    fn the_dot_sits_after_the_word_bottoms_level() {
-        // 160 + 3; 220 − 12.
+    fn the_dot_sits_under_the_word_end_right_edges_level() {
+        // 160 − 12; 220 + 3 (12-01 补稿定稿).
         assert_eq!(
             place(Some(r(100, 200, 160, 220)), (0, 0), WORK, 1.0),
-            (163, 208)
+            (148, 223)
         );
     }
 
-    // Catches: the edge test off by the gap (right + 3 must fit), or the fallback placed
-    // anywhere but under the word's end.
+    // Catches: the old “after the word when there is room” branch left in: near the right
+    // edge the two words below went to different sides.
     #[test]
-    fn without_room_on_the_right_it_goes_under_the_word_end() {
-        // 1902 + 3 = 1905, its right 1917, + 3 = 1920: just fits.
+    fn near_the_right_edge_it_is_under_the_word_all_the_same() {
+        // Once there was just room on the right (1905, 208); now under it: 1902 − 12.
         assert_eq!(
             place(Some(r(1800, 200, 1902, 220)), (0, 0), WORK, 1.0),
-            (1905, 208)
+            (1890, 223)
         );
-        // One more and it doesn't: right edge level with the word's (1903 − 12), 3 below.
         assert_eq!(
             place(Some(r(1800, 200, 1903, 220)), (0, 0), WORK, 1.0),
             (1891, 223)
@@ -923,10 +924,39 @@ mod tests {
     fn it_stays_inside_the_work_area() {
         // 1927 → 1920 − 3 − 12; 1047 → 1040 − 3 − 12.
         assert_eq!(place(None, (1915, 1035), WORK, 1.0), (1905, 1025));
-        // Under a word at the bottom edge (1910 + 3 + 12 + 3 > 1920): pushed back up.
+    }
+
+    // Catches: a word on the work area's last line whose dot is pushed up onto the word
+    // (1898, 1025 before) rather than put above it; the test for room off by the gap.
+    #[test]
+    fn on_the_bottom_line_it_goes_above_the_word_end() {
+        // 1038 + 3 + 12 + 3 > 1040: 1020 − 3 − 12.
         assert_eq!(
             place(Some(r(1850, 1020, 1910, 1038)), (0, 0), WORK, 1.0),
-            (1898, 1025)
+            (1898, 1005)
+        );
+        // 1025 + 3 + 12 + 3 = 1043 > 1040: 1010 − 15.
+        assert_eq!(
+            place(Some(r(100, 1010, 160, 1025)), (0, 0), WORK, 1.0),
+            (148, 995)
+        );
+    }
+
+    // Catches: a word narrower than the dot at the left edge leaving it past the edge.
+    #[test]
+    fn a_narrow_word_at_the_left_edge_keeps_it_in() {
+        // 8 − 12 = −4, pushed to 3.
+        assert_eq!(place(Some(r(0, 200, 8, 220)), (0, 0), WORK, 1.0), (3, 223));
+    }
+
+    // Catches: the case reported on 12-01 (developer in a path in Claude's code block, 200 %):
+    // a 24 dot with a gap of 6, under the word's end, not on the `\Projects` after it.
+    #[test]
+    fn developer_in_a_path_at_200_percent() {
+        let screen = r(0, 0, 3840, 2080);
+        assert_eq!(
+            place(Some(r(400, 300, 530, 332)), (0, 0), screen, 2.0),
+            (506, 338)
         );
     }
 
@@ -937,7 +967,7 @@ mod tests {
         let left = r(-1920, -200, 0, 880);
         assert_eq!(
             place(Some(r(-300, 100, -250, 120)), (0, 0), left, 1.0),
-            (-247, 108)
+            (-262, 123)
         );
         // −1913 is fine; −198 is within 3 of −200, so −197.
         assert_eq!(place(None, (-1925, -210), left, 1.0), (-1913, -197));
@@ -946,13 +976,13 @@ mod tests {
     // Catches: sizes left in DIPs on a scaled monitor.
     #[test]
     fn sizes_follow_the_monitor_scale() {
-        // At 150 %: 18 across, a gap of 5 (4.5 rounded), 18 from the release.
+        // At 150 %: 18 across, a gap of 5 (4.5 rounded), 18 from the release. 160 − 18, 235.
         assert_eq!(
             place(Some(r(100, 200, 160, 230)), (0, 0), WORK, 1.5),
-            (165, 212)
+            (142, 235)
         );
         let wide = r(0, 0, 2560, 1400);
-        // 2545 + 18 + 5 > 2560: under the word, 2540 − 18, 230 + 5.
+        // Under the word at the right edge too: 2540 − 18, 230 + 5.
         assert_eq!(
             place(Some(r(2400, 200, 2540, 230)), (0, 0), wide, 1.5),
             (2522, 235)
