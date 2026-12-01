@@ -35,6 +35,27 @@ $page = Join-Path $work 'missing.html'
 $parse = Invoke-Entry @('--wordside-dictionary-parse', $page) 'parse'
 if ($parse -notmatch '"apiError":"无法读取对照文件"') { $failures += 'the parse entry does not answer' }
 
+# The selection helper is started on shortcut presses. Until it reports itself started,
+# Windows shows the "working in background" pointer for it, which turned for seconds
+# after hover lookup (0.4.0). It must be ready at once; it waits for input and quits when
+# that closes.
+Add-Type -Namespace WordSideCheck -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern uint WaitForInputIdle(IntPtr process, uint milliseconds);'
+$start = [Diagnostics.ProcessStartInfo]::new($Exe, '--wordside-selection-helper')
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardInput = $true
+$start.RedirectStandardOutput = $true
+$helper = [Diagnostics.Process]::Start($start)
+try {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $idle = [WordSideCheck.User32]::WaitForInputIdle($helper.Handle, 2000)
+    "selection helper ready: {0} after {1} ms" -f $(if ($idle -eq 0) { 'yes' } else { 'no' }), $clock.ElapsedMilliseconds
+    if ($idle -ne 0) { $failures += 'the selection helper never reports itself started, so a busy pointer shows for seconds' }
+} finally {
+    $helper.StandardInput.Close()
+    if (-not $helper.WaitForExit(2000)) { $helper.Kill() }
+}
+
 if ($Runtime) {
     $env:APPDATA = Join-Path $work 'appdata'
     New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
